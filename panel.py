@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import threading
@@ -74,12 +75,6 @@ if not os.path.exists("/content/llama-bin/llama-b13046/llama-server"):
         subprocess.run(["curl", "-fLsS", "-o", fname, url], check=True)
         subprocess.run(["tar", "-xzf", fname], check=True)
         os.remove(fname)
-
-if not os.path.exists("/usr/local/bin/cloudflared"):
-    print("Downloading cloudflared...", flush=True)
-    subprocess.run(["curl", "-fLsS", "-o", "/usr/local/bin/cloudflared",
-                    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
-    os.chmod("/usr/local/bin/cloudflared", 0o755)
 
 main_gguf = "/content/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"
 ple_gguf = "/content/models/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
@@ -192,7 +187,7 @@ try:
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     )
     t_w = time.time()
-    with urllib.request.urlopen(wreq, timeout=60) as wr:
+    with urllib.request.urlopen(wreq, timeout=90) as wr:
         wr.read()
     print(f"Warmup pass DONE in {time.time() - t_w:.1f}s!", flush=True)
 except Exception as we:
@@ -246,6 +241,11 @@ if frp_host and frp_token:
         for ln in open("/tmp/frpc.log", errors="ignore").readlines()[-15:]:
             print("[frpc] " + ln.rstrip(), flush=True)
 else:
+    if not os.path.exists("/usr/local/bin/cloudflared"):
+        print("Downloading cloudflared...", flush=True)
+        subprocess.run(["curl", "-fLsS", "-o", "/usr/local/bin/cloudflared",
+                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
+        os.chmod("/usr/local/bin/cloudflared", 0o755)
     for attempt in range(1, 3):
         subprocess.run(["pkill", "-f", "cloudflared"], check=False)
         time.sleep(1)
@@ -292,12 +292,22 @@ def colab_env_for(acct_id):
     d = acct_dir(acct_id)
     data_dir = os.path.join(d, "data")
     cfg_dir = os.path.join(d, "config")
+    dot_cfg = os.path.join(d, ".config")
     os.makedirs(os.path.join(data_dir, "python_keyring"), exist_ok=True)
     os.makedirs(os.path.join(cfg_dir, "colab-cli"), exist_ok=True)
+    # colab_cli resolves ~/.config/colab-cli via HOME (ignoring XDG_CONFIG_HOME),
+    # so isolate HOME per account and link .config -> config to prevent shared sessions.json collisions.
+    if not os.path.lexists(dot_cfg):
+        try:
+            os.symlink("config", dot_cfg)
+        except FileExistsError:
+            pass
     env = os.environ.copy()
     env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
+    env["HOME"] = d
     env["XDG_DATA_HOME"] = data_dir
     env["XDG_CONFIG_HOME"] = cfg_dir
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "30")
     return env
 
 
@@ -471,10 +481,16 @@ def stop_account_vm(acct_id, put_cooldown=True, cooldown_sec=None):
         sess = a["session"]
     pool_log(f"[{acct_id}] Stopping Colab session '{sess}'...")
     try:
-        r = subprocess.run([COLAB_BIN, "stop", "-s", sess], env=colab_env_for(acct_id), capture_output=True, text=True, timeout=60)
+        env = colab_env_for(acct_id)
+        r = subprocess.run([COLAB_BIN, "stop", "-s", sess], env=env, capture_output=True, text=True, timeout=60)
         out = (r.stdout + " " + r.stderr).strip()
         if out:
             pool_log(f"[{acct_id}] stop: {out}")
+        if r.returncode != 0 or "not found" in out.lower():
+            r2 = subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=60)
+            out2 = (r2.stdout + " " + r2.stderr).strip()
+            if out2:
+                pool_log(f"[{acct_id}] stop --all fallback: {out2}")
     except Exception as e:
         pool_log(f"[{acct_id}] stop error: {e}")
 
@@ -561,6 +577,30 @@ def _stream_colab_proc(acct_id, proc, hard_timeout, label, on_line=None):
     return proc.returncode
 
 
+def alloc_frp_port(acct_id):
+    """Allocate an unused local FRP remotePort in 18100..18299 without crc32 collisions."""
+    with LOCK:
+        used_ports = set()
+        for aid, a in STATE["accounts"].items():
+            if aid == acct_id:
+                continue
+            m = re.search(r"127\.0\.0\.1:(\d+)", a.get("public_url") or "")
+            if m:
+                used_ports.add(int(m.group(1)))
+    start_off = zlib.crc32(acct_id.encode()) % 200
+    for i in range(200):
+        port = 18100 + ((start_off + i) % 200)
+        if port in used_ports:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+    return 18100 + start_off
+
+
 def deploy_account_sync(acct_id):
     """Provisions & warms up acct_id until Health 200 OK + Cloudflare URL is verified. Returns (ok, pub_url, vram, err)."""
     with LOCK:
@@ -590,7 +630,7 @@ def deploy_account_sync(acct_id):
                 raise RuntimeError(f"colab new failed (exit {rc_new}) - kemungkinan akun sedang limit/cooldown GPU")
 
         pool_log(f"[{acct_id}] Running model download & llama-server startup...")
-        frp_remote_port = 18100 + (zlib.crc32(acct_id.encode()) % 80)
+        frp_remote_port = alloc_frp_port(acct_id)
         code = (
             REMOTE_DEPLOY_SCRIPT
             .replace("__API_KEY__", json.dumps(api_key))
@@ -601,24 +641,39 @@ def deploy_account_sync(acct_id):
             .replace("__FRP_REMOTE_PORT__", str(frp_remote_port))
             .replace("__FRP_PROXY_NAME__", json.dumps(f"qwen4-{acct_id}"))
         )
-        p_exec = subprocess.Popen(
-            [COLAB_BIN, "exec", "-s", sess, "--timeout", "840"],
-            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
-        )
-        p_exec.stdin.write(code)
-        p_exec.stdin.close()
+        pub_url, vram, model_id = "", "", ""
+        rc_exec = 1
+        for exec_try in range(1, 3):
+            p_exec = subprocess.Popen(
+                [COLAB_BIN, "exec", "-s", sess, "--timeout", "840"],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+            )
+            p_exec.stdin.write(code)
+            p_exec.stdin.close()
 
-        meta = {"pub_url": "", "vram": "", "model_id": ""}
-        def _parse_line(ln):
-            if ln.startswith("PUBLIC_URL="):
-                meta["pub_url"] = ln.split("=", 1)[1].strip()
-            elif ln.startswith("VRAM="):
-                meta["vram"] = ln.split("=", 1)[1].strip()
-            elif ln.startswith("MODEL_ID="):
-                meta["model_id"] = ln.split("=", 1)[1].strip()
+            meta = {"pub_url": "", "vram": "", "model_id": "", "kernel_timeout": False, "started_llama": False}
+            def _parse_line(ln):
+                if ln.startswith("PUBLIC_URL="):
+                    meta["pub_url"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("VRAM="):
+                    meta["vram"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("MODEL_ID="):
+                    meta["model_id"] = ln.split("=", 1)[1].strip()
+                elif "Starting llama-server" in ln:
+                    meta["started_llama"] = True
+                elif "Read timed out" in ln or "ReadTimeout" in ln:
+                    meta["kernel_timeout"] = True
 
-        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=960, label="colab exec", on_line=_parse_line)
-        pub_url, vram, model_id = meta["pub_url"], meta["vram"], meta["model_id"]
+            rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=960, label="colab exec", on_line=_parse_line)
+            pub_url, vram, model_id = meta["pub_url"], meta["vram"], meta["model_id"]
+            if rc_exec == 0 and pub_url and pub_url != "None":
+                break
+            if exec_try == 1 and meta["kernel_timeout"] and not meta["started_llama"]:
+                pool_log(f"[{acct_id}] colab exec hit ReadTimeout before startup; retrying once in 5s...")
+                time.sleep(5)
+                continue
+            break
+
         if rc_exec != 0 or not pub_url or pub_url == "None":
             raise RuntimeError(f"deploy failed (exit {rc_exec}, url={pub_url})")
 
@@ -1380,26 +1435,25 @@ class Handler(BaseHTTPRequestHandler):
         m = c.get("qwen4_session")
         return bool(m and m.value in VALID_TOKENS)
 
+    def _write_response(self, code, content_type, data, extra_headers=None):
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def send_html(self, code, body, extra_headers=None):
-        data = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(data)
+        self._write_response(code, "text/html; charset=utf-8", body.encode("utf-8"), extra_headers=extra_headers)
 
     def send_json(self, code, obj):
-        data = json.dumps(obj).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+        self._write_response(code, "application/json", json.dumps(obj).encode("utf-8"))
 
     def redirect(self, loc, extra_headers=None):
         self.send_response(302)
