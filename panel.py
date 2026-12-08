@@ -35,7 +35,7 @@ PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
 COLAB_BIN = os.environ.get("COLAB_BIN", os.path.expanduser("~/.local/bin/colab"))
 
 VALID_TOKENS = set()
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 OAUTH_FLOWS = {}
 ACTIVE_PROCS = {}  # acct_id -> Popen
 HANDOVER_LOCK = threading.Lock()
