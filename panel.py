@@ -162,6 +162,28 @@ if not ready:
 vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
 print("VRAM=" + vram, flush=True)
 
+# Warmup inference pass (compiles CUDA graphs + faults initial mmap pages before handover!)
+print("Running warmup prompt on new T4 so first user request has 0 cold-start delay...", flush=True)
+try:
+    import json as _json
+    wp = _json.dumps({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "Halo, jawab singkat: siap."}],
+        "max_tokens": 32,
+        "temperature": 1.0
+    }).encode()
+    wreq = urllib.request.Request(
+        "http://127.0.0.1:18080/v1/chat/completions",
+        data=wp,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    )
+    t_w = time.time()
+    with urllib.request.urlopen(wreq, timeout=120) as wr:
+        wr.read()
+    print(f"Warmup pass DONE in {time.time() - t_w:.1f}s!", flush=True)
+except Exception as we:
+    print(f"Warmup warning (non-fatal): {we}", flush=True)
+
 subprocess.run(["pkill", "-f", "cloudflared"], check=False)
 cf_log = open("/tmp/cloudflared.log", "w")
 subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
@@ -407,19 +429,22 @@ def deploy_account_sync(acct_id):
         if p_exec.returncode != 0 or not pub_url or pub_url == "None":
             raise RuntimeError(f"deploy failed (exit {p_exec.returncode}, url={pub_url})")
 
-        # Wait up to 20s for trycloudflare DNS to propagate before switching traffic!
+        # Wait up to 45s for trycloudflare DNS & HTTPS tunnel to respond 200 OK before switching traffic!
         pool_log(f"[{acct_id}] Verifying public tunnel {pub_url}/health ...")
         verified = False
-        for _ in range(10):
+        for _ in range(15):
             try:
-                req = urllib.request.Request(f"{pub_url}/health", headers={"Authorization": f"Bearer {api_key}"})
+                req = urllib.request.Request(
+                    f"{pub_url}/health",
+                    headers={"Authorization": f"Bearer {api_key}", "User-Agent": "curl/8.5.0"}
+                )
                 if urllib.request.urlopen(req, timeout=5).status == 200:
                     verified = True
                     break
             except Exception:
-                time.sleep(2)
+                time.sleep(3)
         if not verified:
-            pool_log(f"[{acct_id}] Tunnel DNS slow to propagate, continuing handover anyway...")
+            raise RuntimeError(f"Public tunnel {pub_url} did not return 200 OK within 45s; aborting handover to protect active account.")
 
         if model_id:
             with LOCK:
