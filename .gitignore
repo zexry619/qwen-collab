@@ -1,0 +1,8 @@
+.env
+state*.json
+*.tmp
+*.log
+accounts/
+__pycache__/
+*.pyc
+.DS_Store

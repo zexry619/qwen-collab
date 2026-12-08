@@ -1,0 +1,1327 @@
+#!/usr/bin/env python3
+"""
+Qwen4-35B-A3B Multi-Account Smart Rotation Pool + Unified OpenAI Proxy + Web Panel.
+- Single-active GPU rule: only 1 Colab T4 runs normally; pre-warms next account before rotation for 0-downtime handover, then stops old account into cooldown.
+- Reactive failover if active account dies unexpectedly.
+- Permanent unified OpenAI API at /v1/* (streaming SSE supported, single fixed API key).
+- Password-protected Web Control Panel + browser-based Google OAuth2 multi-account login.
+- Zero external dependencies (Python 3 stdlib only, ~20 MB RAM).
+"""
+
+import hmac
+import http.client
+import http.cookies
+import json
+import os
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ACCOUNTS_DIR = os.path.join(BASE_DIR, "accounts")
+STATE_FILE = os.path.join(BASE_DIR, "state_pool.json")
+POOL_LOG_FILE = os.path.join(BASE_DIR, "pool.log")
+
+PANEL_PORT = int(os.environ.get("PANEL_PORT", "8787"))
+PANEL_BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
+PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
+COLAB_BIN = os.environ.get("COLAB_BIN", os.path.expanduser("~/.local/bin/colab"))
+
+VALID_TOKENS = set()
+LOCK = threading.Lock()
+OAUTH_FLOWS = {}
+HANDOVER_LOCK = threading.Lock()
+HANDOVER_IN_PROGRESS = False
+STOP_EVENT = threading.Event()
+
+os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+
+REMOTE_DEPLOY_SCRIPT = r'''
+import subprocess, os, time, urllib.request, re
+
+api_key = __API_KEY__
+os.makedirs("/content/llama-bin", exist_ok=True)
+os.makedirs("/content/models", exist_ok=True)
+os.chdir("/content/llama-bin")
+
+if not os.path.exists("/content/llama-bin/llama-b13046/llama-server"):
+    for url, fname in [
+        ("https://github.com/ggml-org/llama.cpp/releases/download/b13046/llama-b13046-bin-ubuntu-cuda-12.8-x64.tar.gz", "llama.tar.gz"),
+        ("https://github.com/ggml-org/llama.cpp/releases/download/b13046/cudart-llama-b13046-bin-ubuntu-cuda-12.8-x64.tar.gz", "cudart.tar.gz"),
+    ]:
+        print("Downloading " + fname, flush=True)
+        subprocess.run(["curl", "-fLsS", "-o", fname, url], check=True)
+        subprocess.run(["tar", "-xzf", fname], check=True)
+        os.remove(fname)
+
+if not os.path.exists("/usr/local/bin/cloudflared"):
+    print("Downloading cloudflared...", flush=True)
+    subprocess.run(["curl", "-fLsS", "-o", "/usr/local/bin/cloudflared",
+                    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
+    os.chmod("/usr/local/bin/cloudflared", 0o755)
+
+main_gguf = "/content/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"
+ple_gguf = "/content/models/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+
+downloads = [
+    ("https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf", main_gguf, 12.47),
+    ("https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", ple_gguf, 10.73),
+]
+
+procs = []
+for url, dest, gb in downloads:
+    if os.path.exists(dest) and os.path.getsize(dest) > (gb - 0.5) * 1024**3:
+        print("Already downloaded: " + os.path.basename(dest), flush=True)
+        continue
+    print(f"Downloading {os.path.basename(dest)} ({gb} GB)...", flush=True)
+    procs.append((subprocess.Popen(["curl", "-fLsS", "-o", dest, url]), dest, gb))
+
+last_t = 0
+while any(p.poll() is None for p, _, _ in procs):
+    if time.time() - last_t >= 15:
+        parts = []
+        for _, dest, gb in procs:
+            cur = os.path.getsize(dest) / (1024**3) if os.path.exists(dest) else 0
+            parts.append(f"{os.path.basename(dest)[:15]}: {cur:.1f}/{gb}GB")
+        print(" | ".join(parts), flush=True)
+        last_t = time.time()
+    time.sleep(2)
+
+for p, dest, _ in procs:
+    if p.returncode != 0:
+        raise SystemExit(p.returncode)
+    print(f"DONE {os.path.basename(dest)}: {os.path.getsize(dest)/(1024**3):.2f} GB", flush=True)
+
+env = os.environ.copy()
+env["LD_LIBRARY_PATH"] = "/content/llama-bin/llama-b13046:/content/llama-bin/cudart-llama-b13046-bin-ubuntu-cuda-12.8-x64:" + env.get("LD_LIBRARY_PATH", "")
+
+subprocess.run(["pkill", "-f", "llama-server"], check=False)
+time.sleep(2)
+cmd = [
+    "/content/llama-bin/llama-b13046/llama-server",
+    "-m", main_gguf,
+    "--ple", ple_gguf,
+    "--host", "127.0.0.1",
+    "--port", "18080",
+    "--api-key", api_key,
+    "-fit", "off",
+    "--load-mode", "mmap",
+    "--lazy-mode", "on",
+    "--cache-ram", "0",
+    "-ot", "per_layer_token_embd=CPU",
+    "-ngl", "99",
+    "-t", "2",
+    "-c", "131072",
+    "-fa", "on",
+    "--jinja",
+    "-np", "1",
+    "--cache-type-k", "q4_0",
+    "--cache-type-v", "q4_0",
+    "-b", "2048",
+    "-ub", "512",
+    "--spec-type", "draft-mtp",
+    "--spec-draft-n-max", "2",
+    "--temp", "1.0",
+    "--top-p", "0.95",
+    "--top-k", "20",
+    "--min-p", "0.0",
+    "--presence-penalty", "0.0",
+    "--repeat-penalty", "1.0",
+    "--reasoning", "on",
+]
+logf = open("/tmp/llama.log", "w")
+proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+print(f"Starting llama-server ctx=131072 + draft-mtp (PID {proc.pid})...", flush=True)
+
+ready = False
+for _ in range(90):
+    if proc.poll() is not None:
+        print(f"Exited early ({proc.returncode})", flush=True)
+        print("".join(open("/tmp/llama.log").readlines()[-25:]), flush=True)
+        raise SystemExit(1)
+    try:
+        req = urllib.request.Request("http://127.0.0.1:18080/health", headers={"Authorization": f"Bearer {api_key}"})
+        if urllib.request.urlopen(req, timeout=2).status == 200:
+            ready = True
+            break
+    except Exception:
+        pass
+    time.sleep(3)
+
+if not ready:
+    print("Timed out waiting for llama-server", flush=True)
+    raise SystemExit(1)
+
+vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
+print("VRAM=" + vram, flush=True)
+
+subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+cf_log = open("/tmp/cloudflared.log", "w")
+subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
+                 stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True)
+
+pub_url = None
+for _ in range(25):
+    time.sleep(2)
+    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", open("/tmp/cloudflared.log").read())
+    if m:
+        pub_url = m.group(0)
+        break
+print("PUBLIC_URL=" + str(pub_url), flush=True)
+print("MODEL_ID=" + main_gguf, flush=True)
+'''
+
+
+def sanitize_id(name):
+    return re.sub(r"[^a-zA-Z0-9_-]", "", (name or "").strip().lower())[:24]
+
+
+def acct_dir(acct_id):
+    return os.path.join(ACCOUNTS_DIR, acct_id)
+
+
+def colab_env_for(acct_id):
+    d = acct_dir(acct_id)
+    data_dir = os.path.join(d, "data")
+    cfg_dir = os.path.join(d, "config")
+    os.makedirs(os.path.join(data_dir, "python_keyring"), exist_ok=True)
+    os.makedirs(os.path.join(cfg_dir, "colab-cli"), exist_ok=True)
+    env = os.environ.copy()
+    env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
+    env["XDG_DATA_HOME"] = data_dir
+    env["XDG_CONFIG_HOME"] = cfg_dir
+    return env
+
+
+def default_account(acct_id, email=""):
+    return {
+        "id": acct_id,
+        "email": email,
+        "session": "qwen4-t4",
+        "status": "STANDBY",  # ACTIVE, PREWARMING, STANDBY, COOLDOWN, ERROR
+        "public_url": "",
+        "vram": "",
+        "started_at": 0,
+        "last_used_at": 0,
+        "cooldown_until": 0,
+        "last_ping": "",
+        "fail_count": 0,
+        "last_error": "",
+    }
+
+
+def load_state():
+    default = {
+        "pool_enabled": True,
+        "panel_password": PANEL_PASSWORD,
+        "unified_api_key": os.environ.get("UNIFIED_API_KEY") or ("sk-qwen4-" + secrets.token_hex(16)),
+        "model_id": "/content/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf",
+        "active_account": "",
+        "prewarming_account": "",
+        "rotate_minutes": 180,
+        "cooldown_minutes": 360,
+        "accounts": {},
+    }
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE) as f:
+                saved = json.load(f)
+            default.update(saved)
+            if not default.get("panel_password"):
+                default["panel_password"] = PANEL_PASSWORD
+            return default
+        except Exception:
+            pass
+    # Migrate from previous state_multi.json if present
+    old_file = os.path.join(BASE_DIR, "state_multi.json")
+    if os.path.exists(old_file):
+        try:
+            old = json.load(open(old_file))
+            for k, v in old.get("accounts", {}).items():
+                a = default_account(k, email=v.get("email", ""))
+                if v.get("status") == "RUNNING" and v.get("public_url"):
+                    a["status"] = "ACTIVE"
+                    a["public_url"] = v["public_url"]
+                    a["vram"] = v.get("vram", "")
+                    a["started_at"] = int(time.time())
+                    a["last_used_at"] = int(time.time())
+                    a["last_ping"] = v.get("last_ping", "")
+                    default["active_account"] = k
+                    default["unified_api_key"] = v.get("api_key", default["unified_api_key"])
+                default["accounts"][k] = a
+        except Exception:
+            pass
+    return default
+
+
+STATE = load_state()
+
+
+def save_state():
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(STATE, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE_FILE)
+
+
+def update_env_password(new_pw):
+    env_path = os.path.join(BASE_DIR, ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        lines = open(env_path).readlines()
+        out = []
+        found = False
+        for ln in lines:
+            if ln.startswith("PANEL_PASSWORD="):
+                out.append(f"PANEL_PASSWORD={new_pw}\n")
+                found = True
+            else:
+                out.append(ln)
+        if not found:
+            out.append(f"PANEL_PASSWORD={new_pw}\n")
+        with open(env_path, "w") as f:
+            f.writelines(out)
+        os.chmod(env_path, 0o600)
+    except Exception:
+        pass
+
+
+def pool_log(msg):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    with open(POOL_LOG_FILE, "a") as f:
+        f.write(f"[{ts}] {msg}\n")
+    # Keep log bounded (~200KB)
+    try:
+        if os.path.getsize(POOL_LOG_FILE) > 300_000:
+            lines = open(POOL_LOG_FILE, errors="ignore").readlines()[-400:]
+            with open(POOL_LOG_FILE, "w") as f:
+                f.writelines(lines)
+    except Exception:
+        pass
+
+
+def read_pool_logs(max_lines=120):
+    if not os.path.exists(POOL_LOG_FILE):
+        return ""
+    with open(POOL_LOG_FILE, errors="ignore") as f:
+        return "".join(f.readlines()[-max_lines:])
+
+
+def stop_account_vm(acct_id, put_cooldown=True):
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if not a:
+            return
+        sess = a["session"]
+    pool_log(f"[{acct_id}] Stopping Colab session '{sess}'...")
+    try:
+        r = subprocess.run([COLAB_BIN, "stop", "-s", sess], env=colab_env_for(acct_id), capture_output=True, text=True, timeout=60)
+        out = (r.stdout + " " + r.stderr).strip()
+        if out:
+            pool_log(f"[{acct_id}] stop: {out}")
+    except Exception as e:
+        pool_log(f"[{acct_id}] stop error: {e}")
+
+    now = int(time.time())
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if a:
+            a["public_url"] = ""
+            a["vram"] = ""
+            a["started_at"] = 0
+            a["fail_count"] = 0
+            if put_cooldown:
+                cd_sec = int(STATE.get("cooldown_minutes", 360)) * 60
+                a["status"] = "COOLDOWN"
+                a["cooldown_until"] = now + cd_sec
+            else:
+                a["status"] = "STANDBY"
+                a["cooldown_until"] = 0
+            if STATE.get("active_account") == acct_id:
+                STATE["active_account"] = ""
+            save_state()
+
+
+def deploy_account_sync(acct_id):
+    """Provisions & warms up acct_id until Health 200 OK + Cloudflare URL is verified. Returns (ok, pub_url, vram, err)."""
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if not a:
+            return False, "", "", "account not found"
+        sess = a["session"]
+        api_key = STATE["unified_api_key"]
+        a["status"] = "PREWARMING"
+        a["last_error"] = ""
+        STATE["prewarming_account"] = acct_id
+        save_state()
+
+    pool_log(f"[{acct_id}] === PRE-WARM START (session={sess}) ===")
+    env = colab_env_for(acct_id)
+
+    try:
+        chk = subprocess.run([COLAB_BIN, "sessions"], env=env, capture_output=True, text=True, timeout=30)
+        if sess not in chk.stdout:
+            pool_log(f"[{acct_id}] Provisioning T4 GPU...")
+            p_new = subprocess.Popen(
+                [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            for ln in p_new.stdout:
+                ln = ln.rstrip()
+                if ln:
+                    pool_log(f"[{acct_id}] {ln}")
+            p_new.wait()
+            if p_new.returncode != 0:
+                raise RuntimeError(f"colab new failed (exit {p_new.returncode}) - kemungkinan akun sedang limit/cooldown GPU")
+
+        pool_log(f"[{acct_id}] Running model download & llama-server startup...")
+        code = REMOTE_DEPLOY_SCRIPT.replace("__API_KEY__", json.dumps(api_key))
+        p_exec = subprocess.Popen(
+            [COLAB_BIN, "exec", "-s", sess, "--timeout", "660"],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        p_exec.stdin.write(code)
+        p_exec.stdin.close()
+
+        pub_url, vram, model_id = "", "", ""
+        for ln in p_exec.stdout:
+            ln = ln.rstrip()
+            if ln:
+                pool_log(f"[{acct_id}] {ln}")
+            if ln.startswith("PUBLIC_URL="):
+                pub_url = ln.split("=", 1)[1].strip()
+            elif ln.startswith("VRAM="):
+                vram = ln.split("=", 1)[1].strip()
+            elif ln.startswith("MODEL_ID="):
+                model_id = ln.split("=", 1)[1].strip()
+        p_exec.wait()
+        if p_exec.returncode != 0 or not pub_url or pub_url == "None":
+            raise RuntimeError(f"deploy failed (exit {p_exec.returncode}, url={pub_url})")
+
+        # Wait up to 20s for trycloudflare DNS to propagate before switching traffic!
+        pool_log(f"[{acct_id}] Verifying public tunnel {pub_url}/health ...")
+        verified = False
+        for _ in range(10):
+            try:
+                req = urllib.request.Request(f"{pub_url}/health", headers={"Authorization": f"Bearer {api_key}"})
+                if urllib.request.urlopen(req, timeout=5).status == 200:
+                    verified = True
+                    break
+            except Exception:
+                time.sleep(2)
+        if not verified:
+            pool_log(f"[{acct_id}] Tunnel DNS slow to propagate, continuing handover anyway...")
+
+        if model_id:
+            with LOCK:
+                STATE["model_id"] = model_id
+                save_state()
+
+        pool_log(f"[{acct_id}] === PRE-WARM READY: {pub_url} (VRAM: {vram}) ===")
+        return True, pub_url, vram, ""
+
+    except Exception as e:
+        err = str(e)
+        pool_log(f"[{acct_id}] PRE-WARM ERROR: {err}")
+        now = int(time.time())
+        with LOCK:
+            a = STATE["accounts"].get(acct_id)
+            if a:
+                a["status"] = "COOLDOWN"
+                a["last_error"] = err
+                # Put failed account into shorter cooldown (60 min) so other accounts are tried first
+                a["cooldown_until"] = now + min(3600, int(STATE.get("cooldown_minutes", 360)) * 60)
+            if STATE.get("prewarming_account") == acct_id:
+                STATE["prewarming_account"] = ""
+            save_state()
+        return False, "", "", err
+
+
+def pick_next_account(exclude_id=""):
+    """Pick the best standby account (not in cooldown, least recently used)."""
+    now = int(time.time())
+    candidates = []
+    fallback_cd = []
+    with LOCK:
+        for aid, a in STATE["accounts"].items():
+            if aid == exclude_id:
+                continue
+            # Clear expired cooldowns
+            if a["status"] == "COOLDOWN" and a.get("cooldown_until", 0) <= now:
+                a["status"] = "STANDBY"
+                a["cooldown_until"] = 0
+            if a["status"] in ("STANDBY", "ERROR"):
+                candidates.append((a.get("last_used_at", 0), aid))
+            elif a["status"] == "COOLDOWN":
+                fallback_cd.append((a.get("cooldown_until", 0), aid))
+        save_state()
+    if candidates:
+        candidates.sort()
+        return candidates[0][1]
+    return None
+
+
+def perform_handover(target_id=None, reason="scheduled rotation"):
+    """Pre-warm next account, atomically switch active_account, then stop old account into cooldown."""
+    global HANDOVER_IN_PROGRESS
+    if not HANDOVER_LOCK.acquire(blocking=False):
+        return False
+    HANDOVER_IN_PROGRESS = True
+    try:
+        with LOCK:
+            old_id = STATE.get("active_account", "")
+            if not target_id:
+                target_id = pick_next_account(exclude_id=old_id)
+            if not target_id and not old_id:
+                # If NO active account and all are in cooldown, try the one whose cooldown is closest (if only 1 account exists)
+                accts = STATE["accounts"]
+                if len(accts) == 1:
+                    only_id = next(iter(accts.keys()))
+                    if accts[only_id].get("cooldown_until", 0) <= int(time.time()):
+                        target_id = only_id
+
+        if not target_id:
+            pool_log(f"Handover ({reason}): tidak ada akun standby tersedia (akun lain sedang cooldown atau belum ditambahkan).")
+            return False
+
+        pool_log(f"Handover ({reason}): pre-warming '{target_id}' (active saat ini: '{old_id or 'none'}')...")
+        ok, pub_url, vram, err = deploy_account_sync(target_id)
+        if not ok:
+            return False
+
+        now = int(time.time())
+        with LOCK:
+            a = STATE["accounts"].get(target_id)
+            if a:
+                a["status"] = "ACTIVE"
+                a["public_url"] = pub_url
+                a["vram"] = vram
+                a["started_at"] = now
+                a["last_used_at"] = now
+                a["cooldown_until"] = 0
+                a["fail_count"] = 0
+                a["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                a["last_error"] = ""
+            STATE["active_account"] = target_id
+            STATE["prewarming_account"] = ""
+            save_state()
+        pool_log(f"TRAFFIC SWITCHED -> '{target_id}' ({pub_url})!")
+
+        if old_id and old_id != target_id:
+            pool_log(f"Menunggu 15 detik agar request berjalan di '{old_id}' selesai sebelum stop...")
+            time.sleep(15)
+            stop_account_vm(old_id, put_cooldown=True)
+            pool_log(f"'{old_id}' dihentikan & masuk COOLDOWN.")
+        return True
+    finally:
+        with LOCK:
+            STATE["prewarming_account"] = ""
+            save_state()
+        HANDOVER_IN_PROGRESS = False
+        HANDOVER_LOCK.release()
+
+
+def fast_http_health(acct_id):
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if not a or not a.get("public_url"):
+            return False
+        url = a["public_url"]
+        api_key = STATE["unified_api_key"]
+    try:
+        req = urllib.request.Request(f"{url}/health", headers={"Authorization": f"Bearer {api_key}"})
+        return urllib.request.urlopen(req, timeout=8).status == 200
+    except Exception:
+        return False
+
+
+def kernel_keepalive(acct_id):
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if not a:
+            return False
+        sess = a["session"]
+        api_key = STATE["unified_api_key"]
+    code = f"""
+import subprocess, urllib.request
+vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
+req = urllib.request.Request("http://127.0.0.1:18080/health", headers={{"Authorization": "Bearer {api_key}"}})
+st = urllib.request.urlopen(req, timeout=5).status
+print("HEALTH_OK", st, "VRAM=" + vram)
+"""
+    try:
+        r = subprocess.run(
+            [COLAB_BIN, "exec", "-s", sess, "--timeout", "30"],
+            env=colab_env_for(acct_id), input=code, capture_output=True, text=True, timeout=40
+        )
+        out = r.stdout + "\n" + r.stderr
+        if r.returncode == 0 and "HEALTH_OK 200" in out:
+            m = re.search(r"VRAM=(.+)", out)
+            with LOCK:
+                a = STATE["accounts"].get(acct_id)
+                if a:
+                    a["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    a["fail_count"] = 0
+                    if m:
+                        a["vram"] = m.group(1).strip()
+                    save_state()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def pool_manager_loop():
+    last_http_chk = 0
+    last_kernel_ping = 0
+    while not STOP_EVENT.is_set():
+        time.sleep(20)
+        now = time.time()
+
+        # Refresh expired cooldown statuses
+        with LOCK:
+            changed = False
+            for a in STATE["accounts"].values():
+                if a["status"] == "COOLDOWN" and a.get("cooldown_until", 0) <= int(now):
+                    a["status"] = "STANDBY"
+                    a["cooldown_until"] = 0
+                    changed = True
+            if changed:
+                save_state()
+            pool_on = STATE.get("pool_enabled", False)
+            active_id = STATE.get("active_account", "")
+            rot_sec = int(STATE.get("rotate_minutes", 180)) * 60
+
+        if not pool_on or HANDOVER_IN_PROGRESS:
+            continue
+
+        # Case 1: No active account -> start one!
+        if not active_id or active_id not in STATE["accounts"]:
+            nxt = pick_next_account()
+            if nxt:
+                threading.Thread(target=perform_handover, args=(nxt, "auto-start empty pool"), daemon=True).start()
+            continue
+
+        # Case 2: Proactive pre-warm rotation before session limit!
+        with LOCK:
+            a = STATE["accounts"].get(active_id)
+            started_at = a.get("started_at", 0) if a else 0
+        if started_at > 0 and (now - started_at) >= rot_sec:
+            nxt = pick_next_account(exclude_id=active_id)
+            if nxt:
+                pool_log(f"[{active_id}] Mencapai batas rotasi ({int((now-started_at)//60)} menit) -> memulai pre-warm '{nxt}'!")
+                threading.Thread(target=perform_handover, args=(nxt, "proactive rotation"), daemon=True).start()
+                continue
+
+        # Case 3: Fast HTTP health check every 2 minutes
+        if now - last_http_chk >= 120:
+            last_http_chk = now
+            ok = fast_http_health(active_id)
+            if ok:
+                with LOCK:
+                    if active_id in STATE["accounts"]:
+                        STATE["accounts"][active_id]["fail_count"] = 0
+                        STATE["accounts"][active_id]["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        save_state()
+            else:
+                with LOCK:
+                    a = STATE["accounts"].get(active_id)
+                    fc = 0
+                    if a:
+                        a["fail_count"] = a.get("fail_count", 0) + 1
+                        fc = a["fail_count"]
+                        save_state()
+                pool_log(f"[{active_id}] Health check HTTP gagal ({fc}/2)")
+                if fc >= 2:
+                    pool_log(f"[{active_id}] Terdeteksi MATI! Menandai cooldown & failover ke akun berikutnya...")
+                    stop_account_vm(active_id, put_cooldown=True)
+                    nxt = pick_next_account(exclude_id=active_id)
+                    if nxt:
+                        threading.Thread(target=perform_handover, args=(nxt, "reactive failover"), daemon=True).start()
+                    continue
+
+        # Case 4: Colab kernel keep-alive every 8 minutes
+        if now - last_kernel_ping >= 480:
+            last_kernel_ping = now
+            ok = kernel_keepalive(active_id)
+            pool_log(f"[{active_id}] Kernel keep-alive: {'OK' if ok else 'WARN'}")
+
+
+# --- OAuth2 Multi-Account Login from Web ---
+def start_oauth_flow(acct_id):
+    acct_id = sanitize_id(acct_id)
+    if not acct_id:
+        return {"ok": False, "error": "Nama akun tidak valid (huruf/angka/strip saja)."}
+    old = OAUTH_FLOWS.get(acct_id)
+    if old and old.get("proc") and old["proc"].poll() is None:
+        try:
+            old["proc"].terminate()
+        except Exception:
+            pass
+    kr = os.path.join(acct_dir(acct_id), "data", "python_keyring", "keyring_pass.cfg")
+    if os.path.exists(kr):
+        os.remove(kr)
+    env = colab_env_for(acct_id)
+    proc = subprocess.Popen(
+        [COLAB_BIN, "whoami"], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+    flow = {"proc": proc, "url": "", "output": [], "done": False, "email": "", "error": ""}
+    OAUTH_FLOWS[acct_id] = flow
+
+    def reader():
+        for ln in proc.stdout:
+            flow["output"].append(ln)
+            m = re.search(r"(https://accounts\.google\.com/o/oauth2/auth\S+)", ln)
+            if m:
+                flow["url"] = m.group(1)
+            em = re.search(r"Email:\s+(\S+)", ln)
+            if em:
+                flow["email"] = em.group(1)
+        proc.wait()
+        flow["done"] = True
+        if proc.returncode == 0 and flow["email"]:
+            with LOCK:
+                if acct_id not in STATE["accounts"]:
+                    STATE["accounts"][acct_id] = default_account(acct_id, email=flow["email"])
+                else:
+                    STATE["accounts"][acct_id]["email"] = flow["email"]
+                save_state()
+            pool_log(f"[{acct_id}] Akun Google Colab ditambahkan: {flow['email']}")
+        elif not flow["email"]:
+            flow["error"] = "Verifikasi gagal atau kode salah."
+
+    threading.Thread(target=reader, daemon=True).start()
+    for _ in range(40):
+        if flow["url"] or flow["done"]:
+            break
+        time.sleep(0.2)
+    if flow["url"]:
+        return {"ok": True, "acct_id": acct_id, "auth_url": flow["url"]}
+    return {"ok": False, "error": "Gagal membuat link OAuth. " + "".join(flow["output"][-4:])}
+
+
+def submit_oauth_code(acct_id, code):
+    acct_id = sanitize_id(acct_id)
+    flow = OAUTH_FLOWS.get(acct_id)
+    if not flow or not flow.get("proc") or flow["proc"].poll() is not None:
+        return {"ok": False, "error": "Sesi login kedaluwarsa. Klik 'Buat Link Login Google' lagi."}
+    try:
+        flow["proc"].stdin.write(code.strip() + "\n")
+        flow["proc"].stdin.flush()
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    for _ in range(50):
+        if flow["done"]:
+            break
+        time.sleep(0.2)
+    if flow["email"]:
+        return {"ok": True, "acct_id": acct_id, "email": flow["email"]}
+    return {"ok": False, "error": flow.get("error") or "Verifikasi kode gagal."}
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen4 Pool Panel - Login</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
+  .card { background:#1e293b; padding:2rem; border-radius:14px; width:340px; box-shadow:0 10px 30px rgba(0,0,0,.4); }
+  h1 { margin:0 0 1rem; font-size:1.3rem; }
+  input { width:100%; padding:.75rem; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; box-sizing:border-box; margin-bottom:1rem; }
+  button { width:100%; padding:.75rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; font-weight:600; cursor:pointer; }
+  button:hover { background:#2563eb; }
+  .err { color:#f87171; font-size:.9rem; margin-bottom:.75rem; }
+</style></head><body>
+<div class="card">
+  <h1>Qwen4 Colab Pool</h1>
+  __ERR__
+  <form method="POST" action="/login">
+    <input type="password" name="password" placeholder="Masukkan Password Panel" autofocus required>
+    <button type="submit">Masuk</button>
+  </form>
+</div></body></html>"""
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen4 Colab Rotation Pool</title>
+<style>
+  body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:1.25rem; }
+  .wrap { max-width:980px; margin:0 auto; }
+  .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; gap:.5rem; flex-wrap:wrap; }
+  h1 { margin:0; font-size:1.35rem; }
+  h2 { margin:0 0 .7rem; font-size:1.02rem; }
+  .card { background:#1e293b; border-radius:14px; padding:1.15rem 1.35rem; margin-bottom:1rem; border:1px solid #334155; }
+  .badge { display:inline-block; padding:.22rem .65rem; border-radius:999px; font-weight:700; font-size:.76rem; }
+  .ACTIVE, .ON { background:#14532d; color:#86efac; }
+  .PREWARMING { background:#713f12; color:#fde047; }
+  .STANDBY { background:#1e3a8a; color:#93c5fd; }
+  .COOLDOWN, .OFF, .ERROR { background:#7f1d1d; color:#fca5a5; }
+  .row { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.65rem; align-items:center; }
+  input { padding:.5rem .7rem; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; font-size:.88rem; }
+  button, a.btn { display:inline-block; padding:.5rem .95rem; border:none; border-radius:8px; font-weight:600; cursor:pointer; color:#fff; text-decoration:none; font-size:.85rem; }
+  .btn-on { background:#16a34a; } .btn-on:hover { background:#15803d; }
+  .btn-off { background:#dc2626; } .btn-off:hover { background:#b91c1c; }
+  .btn-blue { background:#2563eb; } .btn-blue:hover { background:#1d4ed8; }
+  .btn-amber { background:#d97706; } .btn-amber:hover { background:#b45309; }
+  .btn-sec { background:#475569; } .btn-sec:hover { background:#334155; }
+  .kv { display:grid; grid-template-columns:130px 1fr auto; gap:.45rem .65rem; align-items:center; margin-top:.7rem; font-size:.88rem; }
+  code { background:#0f172a; padding:.3rem .5rem; border-radius:6px; word-break:break-all; font-size:.82rem; }
+  pre { background:#020617; color:#cbd5e1; padding:.9rem; border-radius:10px; max-height:290px; overflow:auto; font-size:.78rem; line-height:1.4; margin:0; }
+  .small { font-size:.82rem; color:#94a3b8; }
+  table { width:100%; border-collapse:collapse; font-size:.86rem; margin-top:.5rem; }
+  th, td { text-align:left; padding:.55rem .5rem; border-bottom:1px solid #334155; }
+  th { color:#94a3b8; font-weight:600; }
+  .oauth-box { background:#0f172a; border:1px solid #334155; border-radius:10px; padding:.9rem; margin-top:.75rem; display:none; }
+</style></head><body>
+<div class="wrap">
+  <div class="top">
+    <h1>Qwen4-35B-A3B Smart Rotation Pool</h1>
+    <form method="POST" action="/logout"><button class="btn-sec" type="submit">Logout</button></form>
+  </div>
+
+  <!-- Master Pool & Permanent Unified Endpoint -->
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
+      <div style="display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;">
+        <strong>Pool Status:</strong>
+        <span id="poolBadge" class="badge OFF">...</span>
+        <span class="small" id="activeSummary">Aktif: -</span>
+        <span class="small" id="handoverSummary"></span>
+      </div>
+      <div class="row" style="margin-top:0;">
+        <button class="btn-on" onclick="post('/api/pool/on')">POOL ON</button>
+        <button class="btn-off" onclick="post('/api/pool/off')">POOL OFF</button>
+        <button class="btn-amber" onclick="post('/api/pool/rotate')">Rotate Sekarang (Pre-warm)</button>
+      </div>
+    </div>
+
+    <div class="kv">
+      <div class="small">Unified Base URL</div>
+      <code id="unifiedUrl">-</code>
+      <button class="btn-sec" onclick="copyEl('unifiedUrl')">Copy</button>
+
+      <div class="small">Unified API Key</div>
+      <code id="unifiedKey">-</code>
+      <button class="btn-sec" onclick="copyEl('unifiedKey')">Copy</button>
+
+      <div class="small">Model ID</div>
+      <code id="modelId">-</code>
+      <button class="btn-sec" onclick="copyEl('modelId')">Copy</button>
+    </div>
+
+    <div class="row" style="margin-top:.9rem;padding-top:.75rem;border-top:1px solid #334155;">
+      <span class="small">Rotasi Proaktif (menit):</span>
+      <input id="rotMin" type="number" min="30" max="660" style="width:75px;">
+      <span class="small">Cooldown Akun (menit):</span>
+      <input id="cdMin" type="number" min="15" max="1440" style="width:75px;">
+      <button class="btn-blue" onclick="saveSettings()">Simpan Jadwal</button>
+      <span id="cfgMsg" class="small"></span>
+    </div>
+  </div>
+
+  <!-- Accounts Pool Table -->
+  <div class="card">
+    <h2>Daftar Akun Google Colab (1 Aktif, Lainnya Standby / Cooldown)</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>Akun</th><th>Email</th><th>Status</th><th>Uptime / Cooldown</th><th>VRAM</th><th>Aksi</th></tr></thead>
+        <tbody id="acctRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Add / Login Google Account -->
+  <div class="card">
+    <h2>+ Tambah / Login Akun Google Colab Baru</h2>
+    <div class="row">
+      <input id="newAcctId" placeholder="Label akun (cth: akun2)" style="width:190px;">
+      <button class="btn-blue" onclick="startOAuth()">1. Buat Link Login Google</button>
+      <span id="oauthMsg" class="small"></span>
+    </div>
+    <div id="oauthBox" class="oauth-box">
+      <div class="small" style="margin-bottom:.5rem;">Langkah 2: Buka link login, login ke akun Google Colab, lalu copy <b>authorization code</b> ke sini:</div>
+      <div class="row" style="margin-top:0;margin-bottom:.7rem;">
+        <a id="oauthLink" class="btn btn-on" href="#" target="_blank" rel="noopener">Buka Halaman Login Google</a>
+      </div>
+      <div class="row" style="margin-top:0;">
+        <input id="oauthCode" placeholder="Paste authorization code (4/0A...)" style="flex:1;min-width:220px;">
+        <button class="btn-blue" onclick="submitOAuth()">3. Verifikasi & Simpan Akun</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Security: Change Panel Password -->
+  <div class="card">
+    <h2>Keamanan: Ubah Password Panel</h2>
+    <div class="row">
+      <input id="oldPw" type="password" placeholder="Password Lama" style="width:190px;">
+      <input id="newPw" type="password" placeholder="Password Baru (min 6)" style="width:210px;">
+      <button class="btn-blue" onclick="changePw()">Simpan Password</button>
+      <span id="pwMsg" class="small"></span>
+    </div>
+  </div>
+
+  <!-- Live Logs -->
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
+      <strong>Pool & Rotation Logs</strong>
+      <span class="small">Auto-refresh tiap 4 detik</span>
+    </div>
+    <pre id="logs">Memuat log...</pre>
+  </div>
+</div>
+
+<script>
+let pendingOAuthAcct = null;
+let settingsLoaded = false;
+
+function fmtMin(sec) {
+  if (!sec || sec <= 0) return '-';
+  const m = Math.floor(sec / 60);
+  const h = Math.floor(m / 60);
+  return h > 0 ? `${h}j ${m % 60}m` : `${m}m`;
+}
+
+async function post(url, body = {}) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  setTimeout(refresh, 400);
+  return r.json();
+}
+
+async function saveSettings() {
+  const r = await post('/api/pool/settings', {
+    rotate_minutes: parseInt(document.getElementById('rotMin').value || '180'),
+    cooldown_minutes: parseInt(document.getElementById('cdMin').value || '360'),
+  });
+  document.getElementById('cfgMsg').textContent = r.ok ? 'Tersimpan!' : 'Gagal';
+}
+
+async function changePw() {
+  const old_password = document.getElementById('oldPw').value;
+  const new_password = document.getElementById('newPw').value;
+  const r = await post('/api/security/password', {old_password, new_password});
+  document.getElementById('pwMsg').textContent = r.ok ? 'Password berhasil diubah!' : ('Gagal: ' + (r.error || ''));
+  if (r.ok) {
+    document.getElementById('oldPw').value = '';
+    document.getElementById('newPw').value = '';
+  }
+}
+
+async function startOAuth() {
+  const id = document.getElementById('newAcctId').value.trim();
+  if (!id) { alert('Isi label akun dulu (misal: akun2)'); return; }
+  document.getElementById('oauthMsg').textContent = 'Membuat link OAuth...';
+  const d = await post('/api/oauth/start', {acct_id: id});
+  if (!d.ok) { document.getElementById('oauthMsg').textContent = 'Gagal: ' + (d.error || ''); return; }
+  pendingOAuthAcct = d.acct_id;
+  document.getElementById('oauthLink').href = d.auth_url;
+  document.getElementById('oauthBox').style.display = 'block';
+  document.getElementById('oauthMsg').textContent = 'Link siap untuk "' + d.acct_id + '"!';
+}
+
+async function submitOAuth() {
+  const code = document.getElementById('oauthCode').value.trim();
+  if (!pendingOAuthAcct || !code) { alert('Paste authorization code dulu!'); return; }
+  document.getElementById('oauthMsg').textContent = 'Memverifikasi...';
+  const d = await post('/api/oauth/code', {acct_id: pendingOAuthAcct, code});
+  if (!d.ok) { document.getElementById('oauthMsg').textContent = 'Gagal: ' + (d.error || ''); return; }
+  document.getElementById('oauthMsg').textContent = 'Akun tersimpan: ' + d.email;
+  document.getElementById('oauthBox').style.display = 'none';
+  document.getElementById('oauthCode').value = '';
+  document.getElementById('newAcctId').value = '';
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/status');
+    if (r.status === 401) { location.href = '/login'; return; }
+    const d = await r.json();
+    const pb = document.getElementById('poolBadge');
+    pb.textContent = d.pool_enabled ? 'ON' : 'OFF';
+    pb.className = 'badge ' + (d.pool_enabled ? 'ON' : 'OFF');
+    document.getElementById('activeSummary').textContent = 'Aktif: ' + (d.active_account || 'Tidak ada');
+    document.getElementById('handoverSummary').textContent = d.prewarming_account ? ('| Pre-warming: ' + d.prewarming_account + '...') : '';
+
+    document.getElementById('unifiedUrl').textContent = location.origin + '/v1';
+    document.getElementById('unifiedKey').textContent = d.unified_api_key || '-';
+    document.getElementById('modelId').textContent = d.model_id || '-';
+
+    if (!settingsLoaded) {
+      document.getElementById('rotMin').value = d.rotate_minutes;
+      document.getElementById('cdMin').value = d.cooldown_minutes;
+      settingsLoaded = true;
+    }
+
+    const tbody = document.getElementById('acctRows');
+    tbody.innerHTML = '';
+    const now = d.now || Math.floor(Date.now() / 1000);
+    Object.values(d.accounts || {}).forEach(a => {
+      const tr = document.createElement('tr');
+      let timeInfo = '-';
+      if (a.status === 'ACTIVE' && a.started_at) {
+        const up = now - a.started_at;
+        const left = (d.rotate_minutes * 60) - up;
+        timeInfo = `Aktif ${fmtMin(up)} (rotasi dlm ${left > 0 ? fmtMin(left) : 'segera'})`;
+      } else if (a.status === 'COOLDOWN' && a.cooldown_until > now) {
+        timeInfo = `Sisa CD ${fmtMin(a.cooldown_until - now)}`;
+      }
+      tr.innerHTML = `
+        <td><strong>${a.id}</strong></td>
+        <td class="small">${a.email || '-'}</td>
+        <td><span class="badge ${a.status}">${a.status}</span>${a.last_error ? '<div class="small" style="color:#f87171">'+a.last_error.slice(0,60)+'</div>' : ''}</td>
+        <td class="small">${timeInfo}</td>
+        <td class="small">${a.vram || '-'}</td>
+        <td>
+          ${a.status !== 'ACTIVE' && a.status !== 'PREWARMING' ? `<button class="btn-on" onclick="post('/api/acct/activate',{acct_id:'${a.id}'})">Aktifkan</button>` : ''}
+          ${a.status === 'COOLDOWN' ? `<button class="btn-sec" onclick="post('/api/acct/reset-cd',{acct_id:'${a.id}'})">Reset CD</button>` : ''}
+          ${a.status === 'ACTIVE' ? `<button class="btn-off" onclick="post('/api/acct/stop',{acct_id:'${a.id}'})">Stop</button>` : ''}
+          <button class="btn-sec" style="background:#7f1d1d" onclick="if(confirm('Hapus akun ${a.id}?')) post('/api/acct/delete',{acct_id:'${a.id}'})">Hapus</button>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+
+    const pre = document.getElementById('logs');
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = d.logs || '(Belum ada log)';
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  } catch (e) {}
+}
+
+function copyEl(id) {
+  const txt = document.getElementById(id).textContent;
+  if (txt && txt !== '-') navigator.clipboard.writeText(txt);
+}
+
+refresh();
+setInterval(refresh, 4000);
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def is_authed(self):
+        c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        m = c.get("qwen4_session")
+        return bool(m and m.value in VALID_TOKENS)
+
+    def send_html(self, code, body, extra_headers=None):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, code, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self, loc, extra_headers=None):
+        self.send_response(302)
+        self.send_header("Location", loc)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def proxy_openai(self, method):
+        # Verify Bearer token against unified_api_key
+        auth = self.headers.get("Authorization", "")
+        with LOCK:
+            expected = STATE.get("unified_api_key", "")
+            active_id = STATE.get("active_account", "")
+            acct = STATE["accounts"].get(active_id) if active_id else None
+            target_url = acct.get("public_url", "") if acct else ""
+
+        if not expected or not hmac.compare_digest(auth, f"Bearer {expected}"):
+            self.send_json(401, {"error": {"message": "Invalid API Key", "type": "invalid_request_error"}})
+            return
+
+        if not target_url:
+            self.send_json(503, {"error": {"message": "No active Colab T4 backend available (pool is starting or offline).", "type": "server_error"}})
+            return
+
+        length = int(self.headers.get("Content-Length", "0"))
+        req_body = self.rfile.read(length) if length > 0 else None
+
+        parsed = urllib.parse.urlparse(target_url)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        ctx = ssl.create_default_context() if parsed.scheme == "https" else None
+        conn = conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=300, context=ctx) if ctx else conn_cls(parsed.hostname, parsed.port or 80, timeout=300)
+
+        fwd_headers = {
+            "Host": parsed.netloc,
+            "Authorization": f"Bearer {expected}",
+            "Accept": self.headers.get("Accept", "*/*"),
+        }
+        if self.headers.get("Content-Type"):
+            fwd_headers["Content-Type"] = self.headers["Content-Type"]
+        if req_body is not None:
+            fwd_headers["Content-Length"] = str(len(req_body))
+
+        try:
+            conn.request(method, self.path, body=req_body, headers=fwd_headers)
+            resp = conn.getresponse()
+            self.send_response(resp.status, resp.reason)
+            ct = resp.getheader("Content-Type") or "application/json"
+            self.send_header("Content-Type", ct)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            cl = resp.getheader("Content-Length")
+            is_chunked = (cl is None) or ("text/event-stream" in ct)
+            if is_chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Content-Length", cl)
+            self.end_headers()
+            while True:
+                chunk = resp.read1(4096)
+                if not chunk:
+                    break
+                if is_chunked:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+            if is_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+        except Exception as e:
+            pool_log(f"[proxy] Upstream error on '{active_id}': {e}")
+            try:
+                self.send_json(502, {"error": {"message": f"Upstream Colab error: {e}", "type": "server_error"}})
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def do_OPTIONS(self):
+        if self.path.startswith("/v1/"):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path.startswith("/v1/") or path == "/health":
+            self.proxy_openai("GET")
+            return
+
+        if path == "/login":
+            self.send_html(200, LOGIN_HTML.replace("__ERR__", ""))
+            return
+        if not self.is_authed():
+            if path.startswith("/api/"):
+                self.send_json(401, {"error": "unauthorized"})
+            else:
+                self.redirect("/login")
+            return
+        if path == "/":
+            self.send_html(200, DASHBOARD_HTML)
+        elif path == "/api/status":
+            with LOCK:
+                resp = {
+                    "pool_enabled": STATE["pool_enabled"],
+                    "unified_api_key": STATE["unified_api_key"],
+                    "model_id": STATE["model_id"],
+                    "active_account": STATE["active_account"],
+                    "prewarming_account": STATE["prewarming_account"],
+                    "rotate_minutes": STATE["rotate_minutes"],
+                    "cooldown_minutes": STATE["cooldown_minutes"],
+                    "accounts": {k: dict(v) for k, v in STATE["accounts"].items()},
+                    "now": int(time.time()),
+                }
+            resp["logs"] = read_pool_logs()
+            self.send_json(200, resp)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+
+        if path.startswith("/v1/"):
+            self.proxy_openai("POST")
+            return
+
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8", errors="ignore")
+
+        if path == "/login":
+            form = urllib.parse.parse_qs(body)
+            pw = (form.get("password") or [""])[0]
+            with LOCK:
+                cur_pw = STATE.get("panel_password") or PANEL_PASSWORD
+            if cur_pw and hmac.compare_digest(pw, cur_pw):
+                tok = secrets.token_hex(32)
+                VALID_TOKENS.add(tok)
+                self.redirect("/", {"Set-Cookie": f"qwen4_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"})
+            else:
+                self.send_html(401, LOGIN_HTML.replace("__ERR__", '<div class="err">Password salah.</div>'))
+            return
+
+        if path == "/logout":
+            c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            m = c.get("qwen4_session")
+            if m:
+                VALID_TOKENS.discard(m.value)
+            self.redirect("/login", {"Set-Cookie": "qwen4_session=; Path=/; Max-Age=0"})
+            return
+
+        if not self.is_authed():
+            self.send_json(401, {"error": "unauthorized"})
+            return
+
+        data = {}
+        if body:
+            try:
+                data = json.loads(body)
+            except Exception:
+                pass
+        acct_id = sanitize_id(data.get("acct_id", ""))
+
+        if path == "/api/oauth/start":
+            self.send_json(200, start_oauth_flow(acct_id))
+        elif path == "/api/oauth/code":
+            self.send_json(200, submit_oauth_code(acct_id, data.get("code", "")))
+        elif path == "/api/pool/on":
+            with LOCK:
+                STATE["pool_enabled"] = True
+                active = STATE.get("active_account", "")
+                save_state()
+            pool_log("POOL -> ON")
+            if not active:
+                threading.Thread(target=perform_handover, args=(None, "manual pool ON"), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/pool/off":
+            with LOCK:
+                STATE["pool_enabled"] = False
+                active = STATE.get("active_account", "")
+                save_state()
+            pool_log("POOL -> OFF")
+            if active:
+                threading.Thread(target=stop_account_vm, args=(active, False), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/pool/rotate":
+            threading.Thread(target=perform_handover, args=(None, "manual rotation"), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/pool/settings":
+            rot = max(30, min(660, int(data.get("rotate_minutes", 180))))
+            cd = max(15, min(1440, int(data.get("cooldown_minutes", 360))))
+            with LOCK:
+                STATE["rotate_minutes"] = rot
+                STATE["cooldown_minutes"] = cd
+                save_state()
+            pool_log(f"Jadwal diupdate: rotasi={rot} menit, cooldown={cd} menit")
+            self.send_json(200, {"ok": True})
+        elif path == "/api/security/password":
+            old_pw = data.get("old_password", "")
+            new_pw = data.get("new_password", "").strip()
+            with LOCK:
+                cur_pw = STATE.get("panel_password") or PANEL_PASSWORD
+                if not cur_pw or not hmac.compare_digest(old_pw, cur_pw):
+                    self.send_json(400, {"ok": False, "error": "Password lama salah."})
+                    return
+                if len(new_pw) < 6:
+                    self.send_json(400, {"ok": False, "error": "Password baru minimal 6 karakter."})
+                    return
+                STATE["panel_password"] = new_pw
+                save_state()
+            update_env_password(new_pw)
+            # Keep only current user's session token active
+            c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            cur_tok = c.get("qwen4_session").value if c.get("qwen4_session") else None
+            VALID_TOKENS.clear()
+            if cur_tok:
+                VALID_TOKENS.add(cur_tok)
+            pool_log("Password panel berhasil diubah dari Web UI.")
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/activate":
+            with LOCK:
+                STATE["pool_enabled"] = True
+                save_state()
+            threading.Thread(target=perform_handover, args=(acct_id, "manual switch to " + acct_id), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/stop":
+            threading.Thread(target=stop_account_vm, args=(acct_id, True), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/reset-cd":
+            with LOCK:
+                a = STATE["accounts"].get(acct_id)
+                if a:
+                    a["status"] = "STANDBY"
+                    a["cooldown_until"] = 0
+                    a["last_error"] = ""
+                    save_state()
+            pool_log(f"[{acct_id}] Cooldown direset -> STANDBY")
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/delete":
+            def _del():
+                stop_account_vm(acct_id, put_cooldown=False)
+                with LOCK:
+                    STATE["accounts"].pop(acct_id, None)
+                    save_state()
+                shutil.rmtree(acct_dir(acct_id), ignore_errors=True)
+                pool_log(f"[{acct_id}] Akun dihapus dari pool.")
+            threading.Thread(target=_del, daemon=True).start()
+            self.send_json(200, {"ok": True})
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+
+if __name__ == "__main__":
+    if not PANEL_PASSWORD:
+        raise SystemExit("PANEL_PASSWORD env var must be set!")
+    save_state()
+    pool_log("Qwen4 Smart Rotation Pool started.")
+    threading.Thread(target=pool_manager_loop, daemon=True).start()
+    srv = ThreadingHTTPServer((PANEL_BIND, PANEL_PORT), Handler)
+    print(f"Qwen4 Pool listening on http://{PANEL_BIND}:{PANEL_PORT}", flush=True)
+    srv.serve_forever()

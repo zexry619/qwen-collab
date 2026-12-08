@@ -1,0 +1,16 @@
+[Unit]
+Description=Qwen4 Colab T4 Smart Rotation Pool & Web Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/qwen4-panel
+EnvironmentFile=/home/ubuntu/qwen4-panel/.env
+ExecStart=/usr/bin/python3 /home/ubuntu/qwen4-panel/panel.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
