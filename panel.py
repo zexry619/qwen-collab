@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +35,11 @@ PANEL_PORT = int(os.environ.get("PANEL_PORT", "8787"))
 PANEL_BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
 COLAB_BIN = os.environ.get("COLAB_BIN", os.path.expanduser("~/.local/bin/colab"))
+
+FRP_HOST = os.environ.get("FRP_HOST", "").strip()
+FRP_PORT = int(os.environ.get("FRP_PORT", "7000"))
+FRP_TOKEN = os.environ.get("FRP_TOKEN", "").strip()
+FRP_VER = os.environ.get("FRP_VER", "0.72.0").strip()
 
 VALID_TOKENS = set()
 LOCK = threading.RLock()
@@ -49,6 +55,12 @@ REMOTE_DEPLOY_SCRIPT = r'''
 import subprocess, os, time, urllib.request, re
 
 api_key = __API_KEY__
+frp_host = __FRP_HOST__
+frp_port = __FRP_PORT__
+frp_token = __FRP_TOKEN__
+frp_ver = __FRP_VER__
+frp_remote_port = __FRP_REMOTE_PORT__
+frp_proxy_name = __FRP_PROXY_NAME__
 os.makedirs("/content/llama-bin", exist_ok=True)
 os.makedirs("/content/models", exist_ok=True)
 os.chdir("/content/llama-bin")
@@ -187,34 +199,81 @@ except Exception as we:
     print(f"Warmup warning (non-fatal): {we}", flush=True)
 
 pub_url = None
-for attempt in range(1, 3):
-    subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+if frp_host and frp_token:
+    print(f"Setting up encrypted FRP tunnel -> {frp_host}:{frp_port} (remotePort={frp_remote_port})...", flush=True)
+    if not os.path.exists("/usr/local/bin/frpc"):
+        frp_url = f"https://github.com/fatedier/frp/releases/download/v{frp_ver}/frp_{frp_ver}_linux_amd64.tar.gz"
+        subprocess.run(["curl", "-fLsS", "-o", "/tmp/frp.tar.gz", frp_url], check=True)
+        subprocess.run(["tar", "-xzf", "/tmp/frp.tar.gz", "-C", "/tmp", f"frp_{frp_ver}_linux_amd64/frpc"], check=True)
+        os.replace(f"/tmp/frp_{frp_ver}_linux_amd64/frpc", "/usr/local/bin/frpc")
+        os.chmod("/usr/local/bin/frpc", 0o755)
+        os.remove("/tmp/frp.tar.gz")
+
+    subprocess.run(["pkill", "-f", "frpc"], check=False)
     time.sleep(1)
-    cf_log = open("/tmp/cloudflared.log", "w")
-    cf_proc = subprocess.Popen(
-        ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
-        stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True
+    with open("/tmp/frpc.toml", "w") as f:
+        f.write(
+            f'serverAddr = "{frp_host}"\n'
+            f'serverPort = {frp_port}\n'
+            f'auth.method = "token"\n'
+            f'auth.token = "{frp_token}"\n'
+            f'transport.tls.enable = true\n\n'
+            f'[[proxies]]\n'
+            f'name = "{frp_proxy_name}"\n'
+            f'type = "tcp"\n'
+            f'localIP = "127.0.0.1"\n'
+            f'localPort = 18080\n'
+            f'remotePort = {frp_remote_port}\n'
+        )
+    frp_log = open("/tmp/frpc.log", "w")
+    frp_proc = subprocess.Popen(
+        ["/usr/local/bin/frpc", "-c", "/tmp/frpc.toml"],
+        stdout=frp_log, stderr=subprocess.STDOUT, start_new_session=True
     )
-    for _ in range(30):
-        time.sleep(2)
+    for _ in range(15):
+        time.sleep(1)
         try:
-            txt = open("/tmp/cloudflared.log", errors="ignore").read()
+            txt = open("/tmp/frpc.log", errors="ignore").read()
         except Exception:
             txt = ""
-        m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
-        if m:
-            pub_url = m.group(0)
+        if "start proxy success" in txt:
+            pub_url = f"http://127.0.0.1:{frp_remote_port}"
             break
-        if cf_proc.poll() is not None:
+        if frp_proc.poll() is not None:
             break
-    if pub_url:
-        break
-    print(f"cloudflared attempt {attempt} failed to get URL; retrying...", flush=True)
-    try:
-        for ln in open("/tmp/cloudflared.log", errors="ignore").readlines()[-15:]:
-            print("[cloudflared] " + ln.rstrip(), flush=True)
-    except Exception:
-        pass
+    if not pub_url:
+        print("frpc failed to connect:", flush=True)
+        for ln in open("/tmp/frpc.log", errors="ignore").readlines()[-15:]:
+            print("[frpc] " + ln.rstrip(), flush=True)
+else:
+    for attempt in range(1, 3):
+        subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+        time.sleep(1)
+        cf_log = open("/tmp/cloudflared.log", "w")
+        cf_proc = subprocess.Popen(
+            ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
+            stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+        for _ in range(30):
+            time.sleep(2)
+            try:
+                txt = open("/tmp/cloudflared.log", errors="ignore").read()
+            except Exception:
+                txt = ""
+            m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
+            if m:
+                pub_url = m.group(0)
+                break
+            if cf_proc.poll() is not None:
+                break
+        if pub_url:
+            break
+        print(f"cloudflared attempt {attempt} failed to get URL; retrying...", flush=True)
+        try:
+            for ln in open("/tmp/cloudflared.log", errors="ignore").readlines()[-15:]:
+                print("[cloudflared] " + ln.rstrip(), flush=True)
+        except Exception:
+            pass
 
 print("PUBLIC_URL=" + str(pub_url), flush=True)
 print("MODEL_ID=" + main_gguf, flush=True)
@@ -522,14 +581,24 @@ def deploy_account_sync(acct_id):
                 [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
             )
-            rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=180, label="colab new")
+            rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=360, label="colab new")
             if rc_new != 0:
                 raise RuntimeError(f"colab new failed (exit {rc_new}) - kemungkinan akun sedang limit/cooldown GPU")
 
         pool_log(f"[{acct_id}] Running model download & llama-server startup...")
-        code = REMOTE_DEPLOY_SCRIPT.replace("__API_KEY__", json.dumps(api_key))
+        frp_remote_port = 18100 + (zlib.crc32(acct_id.encode()) % 80)
+        code = (
+            REMOTE_DEPLOY_SCRIPT
+            .replace("__API_KEY__", json.dumps(api_key))
+            .replace("__FRP_HOST__", json.dumps(FRP_HOST))
+            .replace("__FRP_PORT__", str(FRP_PORT))
+            .replace("__FRP_TOKEN__", json.dumps(FRP_TOKEN))
+            .replace("__FRP_VER__", json.dumps(FRP_VER))
+            .replace("__FRP_REMOTE_PORT__", str(frp_remote_port))
+            .replace("__FRP_PROXY_NAME__", json.dumps(f"qwen4-{acct_id}"))
+        )
         p_exec = subprocess.Popen(
-            [COLAB_BIN, "exec", "-s", sess, "--timeout", "660"],
+            [COLAB_BIN, "exec", "-s", sess, "--timeout", "720"],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
         )
         p_exec.stdin.write(code)
@@ -544,7 +613,7 @@ def deploy_account_sync(acct_id):
             elif ln.startswith("MODEL_ID="):
                 meta["model_id"] = ln.split("=", 1)[1].strip()
 
-        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=700, label="colab exec", on_line=_parse_line)
+        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=840, label="colab exec", on_line=_parse_line)
         pub_url, vram, model_id = meta["pub_url"], meta["vram"], meta["model_id"]
         if rc_exec != 0 or not pub_url or pub_url == "None":
             raise RuntimeError(f"deploy failed (exit {rc_exec}, url={pub_url})")
@@ -581,6 +650,11 @@ def deploy_account_sync(acct_id):
     except Exception as e:
         err = str(e)
         pool_log(f"[{acct_id}] PRE-WARM ERROR: {err}")
+        # Clean up any orphaned Colab VM left running by the failed deploy
+        try:
+            subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30)
+        except Exception:
+            pass
         now = int(time.time())
         with LOCK:
             a = STATE["accounts"].get(acct_id)
