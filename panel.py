@@ -327,8 +327,8 @@ def load_state():
         "model_id": "/content/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf",
         "active_account": "",
         "prewarming_account": "",
-        "rotate_minutes": 180,
-        "cooldown_minutes": 360,
+        "rotate_minutes": 90,
+        "cooldown_minutes": 180,
         "accounts": {},
     }
     if os.path.exists(STATE_FILE):
@@ -463,7 +463,7 @@ def force_stop_account(acct_id):
     pool_log(f"[{acct_id}] FORCE STOP selesai -> STANDBY.")
 
 
-def stop_account_vm(acct_id, put_cooldown=True):
+def stop_account_vm(acct_id, put_cooldown=True, cooldown_sec=None):
     with LOCK:
         a = STATE["accounts"].get(acct_id)
         if not a:
@@ -487,7 +487,7 @@ def stop_account_vm(acct_id, put_cooldown=True):
             a["started_at"] = 0
             a["fail_count"] = 0
             if put_cooldown:
-                cd_sec = int(STATE.get("cooldown_minutes", 360)) * 60
+                cd_sec = cooldown_sec if cooldown_sec is not None else (int(STATE.get("cooldown_minutes", 180)) * 60)
                 a["status"] = "COOLDOWN"
                 a["cooldown_until"] = now + cd_sec
             else:
@@ -665,8 +665,10 @@ def deploy_account_sync(acct_id):
             if a:
                 a["status"] = "COOLDOWN"
                 a["last_error"] = err
-                # Put failed account into shorter cooldown (60 min) so other accounts are tried first
-                a["cooldown_until"] = now + min(3600, int(STATE.get("cooldown_minutes", 360)) * 60)
+                # Full cooldown if colab allocation failed (likely GPU quota limit); shorter 30m retry for transient timeouts
+                is_quota = ("colab new failed" in err.lower()) or ("quota" in err.lower()) or ("limit" in err.lower())
+                full_cd = int(STATE.get("cooldown_minutes", 180)) * 60
+                a["cooldown_until"] = now + (full_cd if is_quota else min(1800, full_cd))
             if STATE.get("prewarming_account") == acct_id:
                 STATE["prewarming_account"] = ""
             save_state()
@@ -936,17 +938,19 @@ def pool_manager_loop():
                             save_state()
                     pool_log(f"[{aid}] Health check HTTP gagal ({fc}/2)")
                     if fc >= 2:
-                        pool_log(f"[{aid}] Terdeteksi MATI! Memindahkan primary & membersihkan VM...")
+                        # Mid-session preempt/disconnect gets shorter cooldown (45m) vs full quota cooldown
+                        preempt_cd = min(2700, int(STATE.get("cooldown_minutes", 180)) * 60)
+                        pool_log(f"[{aid}] Terdeteksi MATI! Memindahkan primary & cooldown {preempt_cd // 60}m...")
                         with LOCK:
                             dead_a = STATE["accounts"].get(aid)
                             if dead_a:
                                 dead_a["public_url"] = ""
                                 dead_a["status"] = "COOLDOWN"
-                                dead_a["cooldown_until"] = int(time.time()) + int(STATE.get("cooldown_minutes", 360)) * 60
+                                dead_a["cooldown_until"] = int(time.time()) + preempt_cd
                             save_state()
                         if aid == STATE.get("active_account"):
                             promote_next_active(failed_id=aid, reason=f"{aid} health fail 2x")
-                        threading.Thread(target=stop_account_vm, args=(aid, True), daemon=True).start()
+                        threading.Thread(target=stop_account_vm, args=(aid, True, preempt_cd), daemon=True).start()
 
         # Case 2: Colab kernel keep-alive every 8 minutes across ALL ACTIVE accounts
         if active_ids and (now - last_kernel_ping >= 480):
