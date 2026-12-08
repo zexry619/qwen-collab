@@ -126,7 +126,7 @@ cmd = [
     "--port", "18080",
     "--api-key", api_key,
     "-fit", "off",
-    "--load-mode", "dio",
+    "--load-mode", "mmap",
     "--lazy-mode", "on",
     "--cache-ram", "0",
     "-ot", "per_layer_token_embd=CPU",
@@ -176,7 +176,11 @@ if not ready:
 vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
 print("VRAM=" + vram, flush=True)
 
-# Warmup inference pass (compiles CUDA graphs + faults initial mmap pages before handover!)
+# Sequentially pre-warm ngram-IQ4_NL into reclaimable OS page cache (0% OOM risk, avoids random 4KB page-fault stalls)
+print("Pre-warming ngram-IQ4_NL into OS page cache...", flush=True)
+subprocess.run(["timeout", "45", "dd", f"if={ple_gguf}", "of=/dev/null", "bs=16M", "status=none"], check=False)
+
+# Warmup inference pass (compiles CUDA graphs + finishes cleanly before handover!)
 print("Running warmup prompt on new T4 so first user request has 0 cold-start delay...", flush=True)
 try:
     import json as _json
@@ -192,7 +196,7 @@ try:
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     )
     t_w = time.time()
-    with urllib.request.urlopen(wreq, timeout=90) as wr:
+    with urllib.request.urlopen(wreq, timeout=180) as wr:
         wr.read()
     print(f"Warmup pass DONE in {time.time() - t_w:.1f}s!", flush=True)
 except Exception as we:
