@@ -37,6 +37,7 @@ COLAB_BIN = os.environ.get("COLAB_BIN", os.path.expanduser("~/.local/bin/colab")
 VALID_TOKENS = set()
 LOCK = threading.Lock()
 OAUTH_FLOWS = {}
+ACTIVE_PROCS = {}  # acct_id -> Popen
 HANDOVER_LOCK = threading.Lock()
 HANDOVER_IN_PROGRESS = False
 STOP_EVENT = threading.Event()
@@ -258,6 +259,12 @@ def load_state():
             default.update(saved)
             if not default.get("panel_password"):
                 default["panel_password"] = PANEL_PASSWORD
+            # Recover any orphaned PREWARMING state left behind by a service restart
+            default["prewarming_account"] = ""
+            for a in default.get("accounts", {}).values():
+                if a.get("status") == "PREWARMING":
+                    a["status"] = "STANDBY"
+                    a["last_error"] = "Interrupted by panel restart (reset to STANDBY)"
             return default
         except Exception:
             pass
@@ -338,6 +345,46 @@ def read_pool_logs(max_lines=120):
         return "".join(f.readlines()[-max_lines:])
 
 
+def force_stop_account(acct_id):
+    """Force-kill any stuck local deploy subprocess and terminate ALL Colab VMs on this account."""
+    pool_log(f"[{acct_id}] FORCE STOP diminta...")
+    p = ACTIVE_PROCS.pop(acct_id, None)
+    if p and p.poll() is None:
+        try:
+            p.kill()
+            pool_log(f"[{acct_id}] Killed stuck local colab subprocess (PID {p.pid})")
+        except Exception:
+            pass
+    try:
+        r = subprocess.run(
+            [COLAB_BIN, "stop", "--all"],
+            env=colab_env_for(acct_id),
+            capture_output=True, text=True, timeout=60
+        )
+        out = (r.stdout + " " + r.stderr).strip()
+        if out:
+            pool_log(f"[{acct_id}] colab stop --all: {out}")
+    except Exception as e:
+        pool_log(f"[{acct_id}] force stop error: {e}")
+
+    with LOCK:
+        a = STATE["accounts"].get(acct_id)
+        if a:
+            a["status"] = "STANDBY"
+            a["public_url"] = ""
+            a["vram"] = ""
+            a["started_at"] = 0
+            a["cooldown_until"] = 0
+            a["fail_count"] = 0
+            a["last_error"] = ""
+        if STATE.get("active_account") == acct_id:
+            STATE["active_account"] = ""
+        if STATE.get("prewarming_account") == acct_id:
+            STATE["prewarming_account"] = ""
+        save_state()
+    pool_log(f"[{acct_id}] FORCE STOP selesai -> STANDBY.")
+
+
 def stop_account_vm(acct_id, put_cooldown=True):
     with LOCK:
         a = STATE["accounts"].get(acct_id)
@@ -397,11 +444,13 @@ def deploy_account_sync(acct_id):
                 [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
+            ACTIVE_PROCS[acct_id] = p_new
             for ln in p_new.stdout:
                 ln = ln.rstrip()
                 if ln:
                     pool_log(f"[{acct_id}] {ln}")
             p_new.wait()
+            ACTIVE_PROCS.pop(acct_id, None)
             if p_new.returncode != 0:
                 raise RuntimeError(f"colab new failed (exit {p_new.returncode}) - kemungkinan akun sedang limit/cooldown GPU")
 
@@ -411,6 +460,7 @@ def deploy_account_sync(acct_id):
             [COLAB_BIN, "exec", "-s", sess, "--timeout", "660"],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
+        ACTIVE_PROCS[acct_id] = p_exec
         p_exec.stdin.write(code)
         p_exec.stdin.close()
 
@@ -426,6 +476,7 @@ def deploy_account_sync(acct_id):
             elif ln.startswith("MODEL_ID="):
                 model_id = ln.split("=", 1)[1].strip()
         p_exec.wait()
+        ACTIVE_PROCS.pop(acct_id, None)
         if p_exec.returncode != 0 or not pub_url or pub_url == "None":
             raise RuntimeError(f"deploy failed (exit {p_exec.returncode}, url={pub_url})")
 
@@ -1013,6 +1064,7 @@ async function refresh() {
           ${a.status !== 'ACTIVE' && a.status !== 'PREWARMING' ? `<button class="btn-on" onclick="post('/api/acct/activate',{acct_id:'${a.id}'})">Aktifkan</button>` : ''}
           ${a.status === 'COOLDOWN' ? `<button class="btn-sec" onclick="post('/api/acct/reset-cd',{acct_id:'${a.id}'})">Reset CD</button>` : ''}
           ${a.status === 'ACTIVE' ? `<button class="btn-off" onclick="post('/api/acct/stop',{acct_id:'${a.id}'})">Stop</button>` : ''}
+          <button class="btn-amber" onclick="if(confirm('Force Stop semua VM Colab di akun ${a.id}?')) post('/api/acct/force-stop',{acct_id:'${a.id}'})">Force Stop</button>
           <button class="btn-sec" style="background:#7f1d1d" onclick="if(confirm('Hapus akun ${a.id}?')) post('/api/acct/delete',{acct_id:'${a.id}'})">Hapus</button>
         </td>
       `;
@@ -1313,6 +1365,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True})
         elif path == "/api/acct/stop":
             threading.Thread(target=stop_account_vm, args=(acct_id, True), daemon=True).start()
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/force-stop":
+            threading.Thread(target=force_stop_account, args=(acct_id,), daemon=True).start()
             self.send_json(200, {"ok": True})
         elif path == "/api/acct/reset-cd":
             with LOCK:
