@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import ssl
 import subprocess
 import threading
@@ -169,8 +170,8 @@ try:
     import json as _json
     wp = _json.dumps({
         "model": "qwen4",
-        "messages": [{"role": "user", "content": "Halo, jawab singkat: siap."}],
-        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Halo"}],
+        "max_tokens": 8,
         "temperature": 1.0
     }).encode()
     wreq = urllib.request.Request(
@@ -179,24 +180,42 @@ try:
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     )
     t_w = time.time()
-    with urllib.request.urlopen(wreq, timeout=120) as wr:
+    with urllib.request.urlopen(wreq, timeout=90) as wr:
         wr.read()
     print(f"Warmup pass DONE in {time.time() - t_w:.1f}s!", flush=True)
 except Exception as we:
     print(f"Warmup warning (non-fatal): {we}", flush=True)
 
-subprocess.run(["pkill", "-f", "cloudflared"], check=False)
-cf_log = open("/tmp/cloudflared.log", "w")
-subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
-                 stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True)
-
 pub_url = None
-for _ in range(25):
-    time.sleep(2)
-    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", open("/tmp/cloudflared.log").read())
-    if m:
-        pub_url = m.group(0)
+for attempt in range(1, 3):
+    subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+    time.sleep(1)
+    cf_log = open("/tmp/cloudflared.log", "w")
+    cf_proc = subprocess.Popen(
+        ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:18080"],
+        stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    for _ in range(30):
+        time.sleep(2)
+        try:
+            txt = open("/tmp/cloudflared.log", errors="ignore").read()
+        except Exception:
+            txt = ""
+        m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
+        if m:
+            pub_url = m.group(0)
+            break
+        if cf_proc.poll() is not None:
+            break
+    if pub_url:
         break
+    print(f"cloudflared attempt {attempt} failed to get URL; retrying...", flush=True)
+    try:
+        for ln in open("/tmp/cloudflared.log", errors="ignore").readlines()[-15:]:
+            print("[cloudflared] " + ln.rstrip(), flush=True)
+    except Exception:
+        pass
+
 print("PUBLIC_URL=" + str(pub_url), flush=True)
 print("MODEL_ID=" + main_gguf, flush=True)
 '''
@@ -350,11 +369,8 @@ def force_stop_account(acct_id):
     pool_log(f"[{acct_id}] FORCE STOP diminta...")
     p = ACTIVE_PROCS.pop(acct_id, None)
     if p and p.poll() is None:
-        try:
-            p.kill()
-            pool_log(f"[{acct_id}] Killed stuck local colab subprocess (PID {p.pid})")
-        except Exception:
-            pass
+        _kill_proc_group(p)
+        pool_log(f"[{acct_id}] Killed stuck local colab subprocess (PID {p.pid})")
     try:
         r = subprocess.run(
             [COLAB_BIN, "stop", "--all"],
@@ -420,6 +436,68 @@ def stop_account_vm(acct_id, put_cooldown=True):
             save_state()
 
 
+def _kill_proc_group(proc):
+    """Force-terminate a subprocess and its process group."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _stream_colab_proc(acct_id, proc, hard_timeout, label, on_line=None):
+    """Stream proc.stdout with a hard watchdog timeout and hung-websocket detection."""
+    timed_out = threading.Event()
+    hung_conn = threading.Event()
+    conn_kill_timer = [None]
+
+    def _on_timeout():
+        timed_out.set()
+        pool_log(f"[{acct_id}] {label} exceeded hard timeout ({hard_timeout}s); killing process...")
+        _kill_proc_group(proc)
+
+    watchdog = threading.Timer(hard_timeout, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+    ACTIVE_PROCS[acct_id] = proc
+    try:
+        for ln in proc.stdout:
+            ln = ln.rstrip()
+            if ln:
+                pool_log(f"[{acct_id}] {ln}")
+                if on_line:
+                    on_line(ln)
+                # colab_cli sometimes hangs after printing "Connection was lost."
+                if "Connection was lost." in ln and not hung_conn.is_set():
+                    hung_conn.set()
+                    def _kill_hung():
+                        if proc.poll() is None:
+                            pool_log(f"[{acct_id}] {label} hung after Connection was lost; killing process...")
+                            _kill_proc_group(proc)
+                    t = threading.Timer(5.0, _kill_hung)
+                    t.daemon = True
+                    t.start()
+                    conn_kill_timer[0] = t
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            proc.wait(timeout=5)
+    finally:
+        watchdog.cancel()
+        if conn_kill_timer[0]:
+            conn_kill_timer[0].cancel()
+        ACTIVE_PROCS.pop(acct_id, None)
+
+    if timed_out.is_set():
+        raise RuntimeError(f"{label} timed out after {hard_timeout}s")
+    if hung_conn.is_set():
+        raise RuntimeError(f"{label} lost connection to Colab runtime")
+    return proc.returncode
+
+
 def deploy_account_sync(acct_id):
     """Provisions & warms up acct_id until Health 200 OK + Cloudflare URL is verified. Returns (ok, pub_url, vram, err)."""
     with LOCK:
@@ -442,48 +520,40 @@ def deploy_account_sync(acct_id):
             pool_log(f"[{acct_id}] Provisioning T4 GPU...")
             p_new = subprocess.Popen(
                 [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
             )
-            ACTIVE_PROCS[acct_id] = p_new
-            for ln in p_new.stdout:
-                ln = ln.rstrip()
-                if ln:
-                    pool_log(f"[{acct_id}] {ln}")
-            p_new.wait()
-            ACTIVE_PROCS.pop(acct_id, None)
-            if p_new.returncode != 0:
-                raise RuntimeError(f"colab new failed (exit {p_new.returncode}) - kemungkinan akun sedang limit/cooldown GPU")
+            rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=180, label="colab new")
+            if rc_new != 0:
+                raise RuntimeError(f"colab new failed (exit {rc_new}) - kemungkinan akun sedang limit/cooldown GPU")
 
         pool_log(f"[{acct_id}] Running model download & llama-server startup...")
         code = REMOTE_DEPLOY_SCRIPT.replace("__API_KEY__", json.dumps(api_key))
         p_exec = subprocess.Popen(
             [COLAB_BIN, "exec", "-s", sess, "--timeout", "660"],
-            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
         )
-        ACTIVE_PROCS[acct_id] = p_exec
         p_exec.stdin.write(code)
         p_exec.stdin.close()
 
-        pub_url, vram, model_id = "", "", ""
-        for ln in p_exec.stdout:
-            ln = ln.rstrip()
-            if ln:
-                pool_log(f"[{acct_id}] {ln}")
+        meta = {"pub_url": "", "vram": "", "model_id": ""}
+        def _parse_line(ln):
             if ln.startswith("PUBLIC_URL="):
-                pub_url = ln.split("=", 1)[1].strip()
+                meta["pub_url"] = ln.split("=", 1)[1].strip()
             elif ln.startswith("VRAM="):
-                vram = ln.split("=", 1)[1].strip()
+                meta["vram"] = ln.split("=", 1)[1].strip()
             elif ln.startswith("MODEL_ID="):
-                model_id = ln.split("=", 1)[1].strip()
-        p_exec.wait()
-        ACTIVE_PROCS.pop(acct_id, None)
-        if p_exec.returncode != 0 or not pub_url or pub_url == "None":
-            raise RuntimeError(f"deploy failed (exit {p_exec.returncode}, url={pub_url})")
+                meta["model_id"] = ln.split("=", 1)[1].strip()
 
-        # Wait up to 45s for trycloudflare DNS & HTTPS tunnel to respond 200 OK before switching traffic!
+        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=700, label="colab exec", on_line=_parse_line)
+        pub_url, vram, model_id = meta["pub_url"], meta["vram"], meta["model_id"]
+        if rc_exec != 0 or not pub_url or pub_url == "None":
+            raise RuntimeError(f"deploy failed (exit {rc_exec}, url={pub_url})")
+
+        # Wait up to 90s for trycloudflare DNS & HTTPS tunnel to respond 200 OK before switching traffic!
         pool_log(f"[{acct_id}] Verifying public tunnel {pub_url}/health ...")
         verified = False
-        for _ in range(15):
+        last_probe_err = ""
+        for _ in range(30):
             try:
                 req = urllib.request.Request(
                     f"{pub_url}/health",
@@ -492,10 +562,13 @@ def deploy_account_sync(acct_id):
                 if urllib.request.urlopen(req, timeout=5).status == 200:
                     verified = True
                     break
-            except Exception:
+            except Exception as pe:
+                last_probe_err = str(pe)
                 time.sleep(3)
         if not verified:
-            raise RuntimeError(f"Public tunnel {pub_url} did not return 200 OK within 45s; aborting handover to protect active account.")
+            raise RuntimeError(
+                f"Public tunnel {pub_url} did not return 200 OK within 90s ({last_probe_err}); aborting handover to protect active account."
+            )
 
         if model_id:
             with LOCK:
