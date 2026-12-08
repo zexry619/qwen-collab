@@ -126,7 +126,7 @@ cmd = [
     "--port", "18080",
     "--api-key", api_key,
     "-fit", "off",
-    "--load-mode", "mmap",
+    "--load-mode", "dio",
     "--lazy-mode", "on",
     "--cache-ram", "0",
     "-ot", "per_layer_token_embd=CPU",
@@ -176,18 +176,14 @@ if not ready:
 vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
 print("VRAM=" + vram, flush=True)
 
-# Sequentially pre-warm ngram-IQ4_NL into reclaimable OS page cache (0% OOM risk, avoids random 4KB page-fault stalls)
-print("Pre-warming ngram-IQ4_NL into OS page cache...", flush=True)
-subprocess.run(["timeout", "45", "dd", f"if={ple_gguf}", "of=/dev/null", "bs=16M", "status=none"], check=False)
-
-# Warmup inference pass (compiles CUDA graphs + finishes cleanly before handover!)
-print("Running warmup prompt on new T4 so first user request has 0 cold-start delay...", flush=True)
+# Lightweight warmup inference pass (compiles CUDA graphs cleanly without saturating 12.6 GiB RAM)
+print("Running fast warmup prompt on new T4...", flush=True)
 try:
     import json as _json
     wp = _json.dumps({
         "model": "qwen4",
-        "messages": [{"role": "user", "content": "Halo"}],
-        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 4,
         "temperature": 1.0
     }).encode()
     wreq = urllib.request.Request(
@@ -196,7 +192,7 @@ try:
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     )
     t_w = time.time()
-    with urllib.request.urlopen(wreq, timeout=180) as wr:
+    with urllib.request.urlopen(wreq, timeout=60) as wr:
         wr.read()
     print(f"Warmup pass DONE in {time.time() - t_w:.1f}s!", flush=True)
 except Exception as we:
@@ -606,7 +602,7 @@ def deploy_account_sync(acct_id):
             .replace("__FRP_PROXY_NAME__", json.dumps(f"qwen4-{acct_id}"))
         )
         p_exec = subprocess.Popen(
-            [COLAB_BIN, "exec", "-s", sess, "--timeout", "720"],
+            [COLAB_BIN, "exec", "-s", sess, "--timeout", "840"],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
         )
         p_exec.stdin.write(code)
@@ -621,7 +617,7 @@ def deploy_account_sync(acct_id):
             elif ln.startswith("MODEL_ID="):
                 meta["model_id"] = ln.split("=", 1)[1].strip()
 
-        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=840, label="colab exec", on_line=_parse_line)
+        rc_exec = _stream_colab_proc(acct_id, p_exec, hard_timeout=960, label="colab exec", on_line=_parse_line)
         pub_url, vram, model_id = meta["pub_url"], meta["vram"], meta["model_id"]
         if rc_exec != 0 or not pub_url or pub_url == "None":
             raise RuntimeError(f"deploy failed (exit {rc_exec}, url={pub_url})")
@@ -729,6 +725,11 @@ def pick_next_account(exclude_ids=None):
     now = int(time.time())
     candidates = []
     with LOCK:
+        active_emails = {
+            (a.get("email") or "").strip().lower()
+            for a in STATE["accounts"].values()
+            if a.get("status") in ("ACTIVE", "PREWARMING") and a.get("email")
+        }
         for aid, a in STATE["accounts"].items():
             if aid in excl:
                 continue
@@ -736,6 +737,9 @@ def pick_next_account(exclude_ids=None):
             if a["status"] == "COOLDOWN" and a.get("cooldown_until", 0) <= now:
                 a["status"] = "STANDBY"
                 a["cooldown_until"] = 0
+            em = (a.get("email") or "").strip().lower()
+            if em and em in active_emails:
+                continue
             if a["status"] in ("STANDBY", "ERROR"):
                 candidates.append((a.get("last_used_at", 0), aid))
         save_state()
@@ -856,7 +860,7 @@ def kernel_keepalive(acct_id):
 import subprocess, urllib.request
 vram = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader").strip()
 req = urllib.request.Request("http://127.0.0.1:18080/health", headers={{"Authorization": "Bearer {api_key}"}})
-st = urllib.request.urlopen(req, timeout=5).status
+st = urllib.request.urlopen(req, timeout=10).status
 print("HEALTH_OK", st, "VRAM=" + vram)
 """
     try:
@@ -876,8 +880,10 @@ print("HEALTH_OK", st, "VRAM=" + vram)
                         a["vram"] = m.group(1).strip()
                     save_state()
             return True
-    except Exception:
-        pass
+        snippet = " ".join(out.strip().splitlines()[-2:])[:180]
+        pool_log(f"[{acct_id}] Keep-alive detail (rc={r.returncode}): {snippet or 'empty output'}")
+    except Exception as e:
+        pool_log(f"[{acct_id}] Keep-alive exception: {e}")
     return False
 
 
