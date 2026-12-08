@@ -1129,22 +1129,73 @@ def submit_oauth_code(acct_id, code):
 
 LOGIN_HTML = """<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Qwen4 Pool Panel - Login</title>
+<title>Qwen4 Pool Panel — Masuk</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
-  .card { background:#1e293b; padding:2rem; border-radius:14px; width:340px; box-shadow:0 10px 30px rgba(0,0,0,.4); }
-  h1 { margin:0 0 1rem; font-size:1.3rem; }
-  input { width:100%; padding:.75rem; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; box-sizing:border-box; margin-bottom:1rem; }
-  button { width:100%; padding:.75rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; font-weight:600; cursor:pointer; }
-  button:hover { background:#2563eb; }
-  .err { color:#f87171; font-size:.9rem; margin-bottom:.75rem; }
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at 20% 15%, rgba(56,189,248,.08), transparent 45%),
+                radial-gradient(circle at 85% 80%, rgba(99,102,241,.08), transparent 45%),
+                #0b0f17;
+    color: #e6edf6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    margin: 0;
+    padding: 1.25rem;
+  }
+  .card {
+    background: #121826;
+    border: 1px solid rgba(148,163,184,.14);
+    padding: 2rem;
+    border-radius: 16px;
+    width: 100%;
+    max-width: 380px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }
+  .brand { display: flex; align-items: center; gap: .7rem; margin-bottom: .35rem; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, rgba(56,189,248,.22), rgba(99,102,241,.28));
+    border: 1px solid rgba(125,211,252,.28);
+    display: grid; place-items: center; font-weight: 700; color: #7dd3fc; font-size: .95rem;
+  }
+  h1 { margin: 0; font-size: 1.2rem; font-weight: 650; letter-spacing: -.01em; }
+  .sub { margin: 0 0 1.4rem; color: #94a3b8; font-size: .85rem; }
+  label { display: block; font-size: .78rem; color: #94a3b8; margin-bottom: .4rem; font-weight: 500; }
+  input {
+    width: 100%; padding: .72rem .85rem; border-radius: 10px;
+    border: 1px solid rgba(148,163,184,.18); background: #0b101b; color: #f8fafc;
+    font-size: .92rem; margin-bottom: 1rem; outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,.14); }
+  button {
+    width: 100%; padding: .75rem; border: 1px solid rgba(59,130,246,.45); border-radius: 10px;
+    background: #2563eb; color: #fff; font-weight: 600; font-size: .92rem; cursor: pointer;
+    transition: background .15s, transform .05s;
+  }
+  button:hover { background: #1d4ed8; }
+  button:active { transform: translateY(1px); }
+  .err {
+    background: rgba(244,63,94,.12); border: 1px solid rgba(244,63,94,.28);
+    color: #fda4af; font-size: .85rem; padding: .6rem .8rem; border-radius: 10px; margin-bottom: 1rem;
+  }
 </style></head><body>
 <div class="card">
-  <h1>Qwen4 Colab Pool</h1>
+  <div class="brand">
+    <div class="logo">Q4</div>
+    <div>
+      <h1>Qwen4 Colab Pool</h1>
+    </div>
+  </div>
+  <p class="sub">Masuk untuk mengelola pool GPU &amp; endpoint OpenAI</p>
   __ERR__
   <form method="POST" action="/login">
-    <input type="password" name="password" placeholder="Masukkan Password Panel" autofocus required>
-    <button type="submit">Masuk</button>
+    <label for="pw">Password Panel</label>
+    <input id="pw" type="password" name="password" placeholder="Masukkan password panel" autofocus required>
+    <button type="submit">Masuk ke Dashboard</button>
   </form>
 </div></body></html>"""
 
@@ -1152,139 +1203,415 @@ DASHBOARD_HTML = """<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Qwen4 Colab Rotation Pool</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:1.25rem; }
-  .wrap { max-width:980px; margin:0 auto; }
-  .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; gap:.5rem; flex-wrap:wrap; }
-  h1 { margin:0; font-size:1.35rem; }
-  h2 { margin:0 0 .7rem; font-size:1.02rem; }
-  .card { background:#1e293b; border-radius:14px; padding:1.15rem 1.35rem; margin-bottom:1rem; border:1px solid #334155; }
-  .badge { display:inline-block; padding:.22rem .65rem; border-radius:999px; font-weight:700; font-size:.76rem; }
-  .ACTIVE, .ON { background:#14532d; color:#86efac; }
-  .PREWARMING { background:#713f12; color:#fde047; }
-  .STANDBY { background:#1e3a8a; color:#93c5fd; }
-  .PRIMARY { background:#0284c7; color:#ffffff; margin-left:.35rem; }
-  .HOT { background:#334155; color:#cbd5e1; margin-left:.35rem; }
-  .COOLDOWN, .OFF, .ERROR { background:#7f1d1d; color:#fca5a5; }
-  .row { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.65rem; align-items:center; }
-  input { padding:.5rem .7rem; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; font-size:.88rem; }
-  button, a.btn { display:inline-block; padding:.5rem .95rem; border:none; border-radius:8px; font-weight:600; cursor:pointer; color:#fff; text-decoration:none; font-size:.85rem; }
-  .btn-on { background:#16a34a; } .btn-on:hover { background:#15803d; }
-  .btn-off { background:#dc2626; } .btn-off:hover { background:#b91c1c; }
-  .btn-blue { background:#2563eb; } .btn-blue:hover { background:#1d4ed8; }
-  .btn-amber { background:#d97706; } .btn-amber:hover { background:#b45309; }
-  .btn-sec { background:#475569; } .btn-sec:hover { background:#334155; }
-  .kv { display:grid; grid-template-columns:130px 1fr auto; gap:.45rem .65rem; align-items:center; margin-top:.7rem; font-size:.88rem; }
-  code { background:#0f172a; padding:.3rem .5rem; border-radius:6px; word-break:break-all; font-size:.82rem; }
-  pre { background:#020617; color:#cbd5e1; padding:.9rem; border-radius:10px; max-height:290px; overflow:auto; font-size:.78rem; line-height:1.4; margin:0; }
-  .small { font-size:.82rem; color:#94a3b8; }
-  table { width:100%; border-collapse:collapse; font-size:.86rem; margin-top:.5rem; }
-  th, td { text-align:left; padding:.55rem .5rem; border-bottom:1px solid #334155; }
-  th { color:#94a3b8; font-weight:600; }
-  .oauth-box { background:#0f172a; border:1px solid #334155; border-radius:10px; padding:.9rem; margin-top:.75rem; display:none; }
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --surface: #121826;
+    --surface-2: #0b101b;
+    --border: rgba(148, 163, 184, 0.13);
+    --border-strong: rgba(148, 163, 184, 0.22);
+    --text: #e6edf6;
+    --muted: #94a3b8;
+    --dim: #64748b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at 12% 0%, rgba(56,189,248,.06), transparent 40%),
+                radial-gradient(circle at 88% 10%, rgba(99,102,241,.06), transparent 40%),
+                var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 1.5rem 1.25rem 2.5rem;
+    line-height: 1.45;
+    font-size: 14px;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+
+  /* Header */
+  .top {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 1rem; flex-wrap: wrap; margin-bottom: 1.25rem;
+    padding-bottom: 1rem; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: .8rem; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
+    background: linear-gradient(135deg, rgba(56,189,248,.18), rgba(99,102,241,.24));
+    border: 1px solid rgba(125,211,252,.25);
+    display: grid; place-items: center; font-weight: 700; color: #7dd3fc; font-size: .95rem;
+  }
+  h1 { margin: 0; font-size: 1.22rem; font-weight: 650; letter-spacing: -.015em; }
+  .subtitle { font-size: .8rem; color: var(--muted); margin-top: .1rem; }
+  .top-right { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+
+  /* Stats strip */
+  .stats {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: .85rem; margin-bottom: 1rem;
+  }
+  .stat {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 13px; padding: .9rem 1.05rem;
+  }
+  .stat-label { font-size: .74rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
+  .stat-val { margin-top: .35rem; font-size: 1.08rem; font-weight: 650; display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .stat-sub { margin-top: .22rem; font-size: .78rem; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Grids & Cards */
+  .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 1rem; margin-bottom: 1rem; }
+  .grid-even { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 1.15rem 1.25rem; margin-bottom: 1rem;
+  }
+  .grid-2 .card, .grid-even .card { margin-bottom: 0; }
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: .75rem; flex-wrap: wrap; margin-bottom: .9rem;
+  }
+  h2 { margin: 0; font-size: .96rem; font-weight: 650; letter-spacing: -.01em; color: #f1f5f9; }
+  .small { font-size: .8rem; color: var(--muted); }
+  .dim { font-size: .76rem; color: var(--dim); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: .32rem;
+    padding: .2rem .58rem; border-radius: 999px;
+    font-weight: 600; font-size: .72rem; letter-spacing: .02em;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }
+  .PRIMARY::before, .HOT::before { display: none; }
+  .ACTIVE, .ON { background: rgba(16,185,129,.13); color: #6ee7b7; border-color: rgba(16,185,129,.26); }
+  .PREWARMING { background: rgba(245,158,11,.13); color: #fcd34d; border-color: rgba(245,158,11,.26); }
+  .STANDBY { background: rgba(56,189,248,.11); color: #7dd3fc; border-color: rgba(56,189,248,.24); }
+  .PRIMARY { background: rgba(99,102,241,.2); color: #c7d2fe; border-color: rgba(129,140,248,.35); margin-left: .35rem; }
+  .HOT { background: rgba(148,163,184,.12); color: #cbd5e1; border-color: rgba(148,163,184,.22); margin-left: .35rem; }
+  .COOLDOWN, .OFF, .ERROR { background: rgba(244,63,94,.11); color: #fda4af; border-color: rgba(244,63,94,.24); }
+
+  /* Inputs & Buttons */
+  .row { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
+  .field { display: flex; flex-direction: column; gap: .3rem; }
+  .field label { font-size: .74rem; color: var(--muted); font-weight: 500; }
+  input {
+    padding: .5rem .72rem; border-radius: 9px;
+    border: 1px solid var(--border-strong); background: var(--surface-2); color: #f8fafc;
+    font-size: .84rem; outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,.12); }
+
+  button, a.btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
+    padding: .46rem .85rem; border-radius: 9px; border: 1px solid transparent;
+    font-weight: 580; font-size: .81rem; cursor: pointer; text-decoration: none;
+    transition: background .15s, border-color .15s, color .15s, transform .05s;
+    white-space: nowrap; line-height: 1.2;
+  }
+  button:active, a.btn:active { transform: translateY(1px); }
+  .btn-sm { padding: .32rem .58rem; font-size: .75rem; border-radius: 7px; }
+
+  .btn-on { background: rgba(16,185,129,.18); color: #6ee7b7; border-color: rgba(16,185,129,.35); }
+  .btn-on:hover { background: rgba(16,185,129,.28); }
+  .btn-off { background: rgba(244,63,94,.15); color: #fda4af; border-color: rgba(244,63,94,.3); }
+  .btn-off:hover { background: rgba(244,63,94,.25); }
+  .btn-blue { background: rgba(59,130,246,.2); color: #93c5fd; border-color: rgba(59,130,246,.38); }
+  .btn-blue:hover { background: rgba(59,130,246,.32); }
+  .btn-amber { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.3); }
+  .btn-amber:hover { background: rgba(245,158,11,.25); }
+  .btn-sec { background: rgba(148,163,184,.1); color: #cbd5e1; border-color: rgba(148,163,184,.2); }
+  .btn-sec:hover { background: rgba(148,163,184,.18); color: #fff; }
+  .btn-danger { background: transparent; color: #fda4af; border-color: rgba(244,63,94,.24); }
+  .btn-danger:hover { background: rgba(244,63,94,.16); }
+
+  /* Endpoint Key-Value list */
+  .kv { display: flex; flex-direction: column; gap: .6rem; }
+  .kv-item {
+    display: grid; grid-template-columns: 112px 1fr auto; gap: .65rem; align-items: center;
+    background: var(--surface-2); border: 1px solid var(--border);
+    padding: .5rem .65rem; border-radius: 10px;
+  }
+  .kv-label { font-size: .76rem; color: var(--muted); font-weight: 500; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: #e2e8f0; word-break: break-all; font-size: .79rem;
+  }
+
+  /* Settings Grid */
+  .cfg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; margin-top: .85rem; }
+  .cfg-grid input { width: 100%; font-variant-numeric: tabular-nums; }
+  .divider { height: 1px; background: var(--border); margin: .9rem 0; }
+
+  /* Table */
+  .filter-bar { display: flex; gap: .35rem; flex-wrap: wrap; align-items: center; }
+  .pill-tab {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    padding: .28rem .65rem; border-radius: 999px; font-size: .75rem; font-weight: 550;
+  }
+  .pill-tab:hover { color: var(--text); border-color: var(--border-strong); }
+  .pill-tab.active { background: rgba(56,189,248,.14); color: #7dd3fc; border-color: rgba(56,189,248,.32); }
+
+  .tbl-wrap { overflow-x: auto; margin: 0 -.25rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .83rem; }
+  th, td { text-align: left; padding: .68rem .6rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th {
+    color: var(--dim); font-size: .73rem; font-weight: 600;
+    text-transform: uppercase; letter-spacing: .04em;
+  }
+  tbody tr { transition: background .12s; }
+  tbody tr:hover { background: rgba(148,163,184,.04); }
+  tbody tr:last-child td { border-bottom: none; }
+  .acct-name { font-weight: 650; color: #f8fafc; }
+  .err-note {
+    margin-top: .28rem; font-size: .74rem; color: #fda4af;
+    max-width: 300px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  .actions-cell { display: flex; flex-wrap: wrap; gap: .32rem; align-items: center; }
+
+  /* OAuth wizard */
+  .oauth-box {
+    background: var(--surface-2); border: 1px solid var(--border-strong);
+    border-radius: 11px; padding: .9rem; margin-top: .8rem; display: none;
+  }
+
+  /* Logs */
+  pre {
+    background: #070a11; border: 1px solid var(--border); color: #cbd5e1;
+    padding: .9rem 1rem; border-radius: 11px; max-height: 320px; overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: .76rem; line-height: 1.5; margin: 0;
+  }
+  pre::-webkit-scrollbar { width: 8px; height: 8px; }
+  pre::-webkit-scrollbar-thumb { background: rgba(148,163,184,.22); border-radius: 99px; }
+
+  /* Toast */
+  .toast {
+    position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 99;
+    background: #1e293b; color: #f8fafc; border: 1px solid var(--border-strong);
+    padding: .6rem .95rem; border-radius: 10px; font-size: .82rem; font-weight: 500;
+    box-shadow: 0 12px 30px rgba(0,0,0,.45);
+    opacity: 0; transform: translateY(8px); pointer-events: none;
+    transition: opacity .18s, transform .18s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 920px) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-even { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    body { padding: 1rem .75rem 2rem; }
+    .stats { grid-template-columns: 1fr; }
+    .kv-item { grid-template-columns: 1fr; gap: .35rem; }
+    .cfg-grid { grid-template-columns: 1fr; }
+  }
 </style></head><body>
 <div class="wrap">
   <div class="top">
-    <h1>Qwen4-35B-A3B Smart Rotation Pool</h1>
-    <form method="POST" action="/logout"><button class="btn-sec" type="submit">Logout</button></form>
+    <div class="brand">
+      <div class="logo">Q4</div>
+      <div>
+        <h1>Qwen4-35B-A3B Rotation Pool</h1>
+        <div class="subtitle">Multi-Account Colab T4 &middot; Encrypted FRP Tunnel &middot; Unified OpenAI API</div>
+      </div>
+    </div>
+    <div class="top-right">
+      <span id="poolBadge" class="badge OFF">...</span>
+      <form method="POST" action="/logout" style="margin:0;"><button class="btn-sec" type="submit">Logout</button></form>
+    </div>
   </div>
 
-  <!-- Master Pool & Permanent Unified Endpoint -->
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
-      <div style="display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;">
-        <strong>Pool Status:</strong>
-        <span id="poolBadge" class="badge OFF">...</span>
-        <span class="small" id="activeSummary">Aktif: -</span>
-        <span class="small" id="handoverSummary"></span>
+  <!-- Summary KPIs -->
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-label">Active Pool</div>
+      <div class="stat-val num" id="statPool">-</div>
+      <div class="stat-sub" id="activeSummary">Memuat status...</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Primary Node</div>
+      <div class="stat-val" id="statPrimary">-</div>
+      <div class="stat-sub" id="statPrimarySub">-</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Standby / Pre-warm</div>
+      <div class="stat-val" id="statPrewarm">-</div>
+      <div class="stat-sub" id="handoverSummary">Tidak ada handover berjalan</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Distribusi Akun</div>
+      <div class="stat-val num" id="statCounts">-</div>
+      <div class="stat-sub" id="statCountsSub">-</div>
+    </div>
+  </div>
+
+  <!-- Unified API + Pool Control -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <h2>Unified OpenAI Endpoint</h2>
+        <span class="dim">Permanent Base URL &amp; Key</span>
       </div>
-      <div class="row" style="margin-top:0;">
-        <button class="btn-on" onclick="post('/api/pool/on')">POOL ON</button>
-        <button class="btn-off" onclick="post('/api/pool/off')">POOL OFF</button>
-        <button class="btn-amber" onclick="post('/api/pool/rotate')">Rotate Sekarang (Pre-warm)</button>
+      <div class="kv">
+        <div class="kv-item">
+          <div class="kv-label">Base URL</div>
+          <code id="unifiedUrl">-</code>
+          <button class="btn-sec btn-sm" onclick="copyEl('unifiedUrl')">Copy</button>
+        </div>
+        <div class="kv-item">
+          <div class="kv-label">API Key</div>
+          <code id="unifiedKey">-</code>
+          <div class="row" style="gap:.3rem;">
+            <button class="btn-sec btn-sm" onclick="toggleKey()" id="keyVisBtn">Hide</button>
+            <button class="btn-sec btn-sm" onclick="copyEl('unifiedKey')">Copy</button>
+          </div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-label">Model ID</div>
+          <code id="modelId">-</code>
+          <button class="btn-sec btn-sm" onclick="copyEl('modelId')">Copy</button>
+        </div>
       </div>
     </div>
 
-    <div class="kv">
-      <div class="small">Unified Base URL</div>
-      <code id="unifiedUrl">-</code>
-      <button class="btn-sec" onclick="copyEl('unifiedUrl')">Copy</button>
-
-      <div class="small">Unified API Key</div>
-      <code id="unifiedKey">-</code>
-      <button class="btn-sec" onclick="copyEl('unifiedKey')">Copy</button>
-
-      <div class="small">Model ID</div>
-      <code id="modelId">-</code>
-      <button class="btn-sec" onclick="copyEl('modelId')">Copy</button>
-    </div>
-
-    <div class="row" style="margin-top:.9rem;padding-top:.75rem;border-top:1px solid #334155;">
-      <span class="small">Target Akun Aktif:</span>
-      <input id="targetAct" type="number" min="1" max="4" style="width:60px;" title="Jumlah akun Colab aktif bersamaan (2 = 1 Primary + 1 Hot-Standby)">
-      <span class="small">Rotasi Proaktif (menit):</span>
-      <input id="rotMin" type="number" min="30" max="660" style="width:75px;">
-      <span class="small">Cooldown Akun (menit):</span>
-      <input id="cdMin" type="number" min="15" max="1440" style="width:75px;">
-      <button class="btn-blue" onclick="saveSettings()">Simpan Jadwal</button>
-      <span id="cfgMsg" class="small"></span>
+    <div class="card">
+      <div class="card-head">
+        <h2>Kontrol Pool &amp; Jadwal</h2>
+        <span id="cfgMsg" class="small"></span>
+      </div>
+      <div class="row">
+        <button class="btn-on" onclick="post('/api/pool/on','Pool diaktifkan')">POOL ON</button>
+        <button class="btn-off" onclick="post('/api/pool/off','Pool dimatikan')">POOL OFF</button>
+        <button class="btn-amber" onclick="post('/api/pool/rotate','Rotasi manual dimulai')">Rotate Sekarang</button>
+      </div>
+      <div class="divider"></div>
+      <div class="cfg-grid">
+        <div class="field">
+          <label for="targetAct">Target Aktif</label>
+          <input id="targetAct" type="number" min="1" max="4" title="2 = 1 Primary + 1 Hot-Standby">
+        </div>
+        <div class="field">
+          <label for="rotMin">Rotasi (menit)</label>
+          <input id="rotMin" type="number" min="30" max="660">
+        </div>
+        <div class="field">
+          <label for="cdMin">Cooldown (menit)</label>
+          <input id="cdMin" type="number" min="15" max="1440">
+        </div>
+      </div>
+      <div class="row" style="margin-top:.75rem;justify-content:space-between;">
+        <span class="dim">Target 2 = 1 Primary + 1 Hot-Standby</span>
+        <button class="btn-blue" onclick="saveSettings()">Simpan Jadwal</button>
+      </div>
     </div>
   </div>
 
   <!-- Accounts Pool Table -->
   <div class="card">
-    <h2>Daftar Akun Google Colab (Primary + Hot-Standby / Cooldown)</h2>
-    <div style="overflow-x:auto;">
+    <div class="card-head">
+      <div>
+        <h2>Daftar Akun Google Colab</h2>
+      </div>
+      <div class="filter-bar">
+        <button class="pill-tab active" data-filter="ALL" onclick="setFilter('ALL')">Semua</button>
+        <button class="pill-tab" data-filter="ACTIVE" onclick="setFilter('ACTIVE')">Active</button>
+        <button class="pill-tab" data-filter="STANDBY" onclick="setFilter('STANDBY')">Standby</button>
+        <button class="pill-tab" data-filter="COOLDOWN" onclick="setFilter('COOLDOWN')">Cooldown</button>
+      </div>
+    </div>
+    <div class="tbl-wrap">
       <table>
-        <thead><tr><th>Akun</th><th>Email</th><th>Status</th><th>Uptime / Cooldown</th><th>VRAM</th><th>Aksi</th></tr></thead>
+        <thead>
+          <tr><th>Akun</th><th>Email</th><th>Status</th><th>Uptime / Cooldown</th><th>VRAM</th><th>Aksi</th></tr>
+        </thead>
         <tbody id="acctRows"></tbody>
       </table>
     </div>
   </div>
 
-  <!-- Add / Login Google Account -->
-  <div class="card">
-    <h2>+ Tambah / Login Akun Google Colab Baru</h2>
-    <div class="row">
-      <input id="newAcctId" placeholder="Label akun (cth: akun2)" style="width:190px;">
-      <button class="btn-blue" onclick="startOAuth()">1. Buat Link Login Google</button>
-      <span id="oauthMsg" class="small"></span>
-    </div>
-    <div id="oauthBox" class="oauth-box">
-      <div class="small" style="margin-bottom:.5rem;">Langkah 2: Buka link login, login ke akun Google Colab, lalu copy <b>authorization code</b> ke sini:</div>
-      <div class="row" style="margin-top:0;margin-bottom:.7rem;">
-        <a id="oauthLink" class="btn btn-on" href="#" target="_blank" rel="noopener">Buka Halaman Login Google</a>
+  <!-- Add Account + Security -->
+  <div class="grid-even">
+    <div class="card">
+      <div class="card-head">
+        <h2>+ Tambah Akun Google Colab</h2>
+        <span id="oauthMsg" class="small"></span>
       </div>
-      <div class="row" style="margin-top:0;">
-        <input id="oauthCode" placeholder="Paste authorization code (4/0A...)" style="flex:1;min-width:220px;">
-        <button class="btn-blue" onclick="submitOAuth()">3. Verifikasi & Simpan Akun</button>
+      <div class="row">
+        <input id="newAcctId" placeholder="Label akun (cth: akun14)" style="flex:1;min-width:170px;">
+        <button class="btn-blue" onclick="startOAuth()">1. Buat Link Login</button>
+      </div>
+      <div id="oauthBox" class="oauth-box">
+        <div class="small" style="margin-bottom:.55rem;">Langkah 2: Login akun Google Colab, lalu paste <b>authorization code</b>:</div>
+        <div class="row" style="margin-bottom:.65rem;">
+          <a id="oauthLink" class="btn btn-on btn-sm" href="#" target="_blank" rel="noopener">Buka Halaman Login Google</a>
+        </div>
+        <div class="row">
+          <input id="oauthCode" placeholder="Paste authorization code (4/0A...)" style="flex:1;min-width:200px;">
+          <button class="btn-blue btn-sm" onclick="submitOAuth()">3. Verifikasi &amp; Simpan</button>
+        </div>
       </div>
     </div>
-  </div>
 
-  <!-- Security: Change Panel Password -->
-  <div class="card">
-    <h2>Keamanan: Ubah Password Panel</h2>
-    <div class="row">
-      <input id="oldPw" type="password" placeholder="Password Lama" style="width:190px;">
-      <input id="newPw" type="password" placeholder="Password Baru (min 6)" style="width:210px;">
-      <button class="btn-blue" onclick="changePw()">Simpan Password</button>
-      <span id="pwMsg" class="small"></span>
+    <div class="card">
+      <div class="card-head">
+        <h2>Keamanan Panel</h2>
+        <span id="pwMsg" class="small"></span>
+      </div>
+      <div class="row">
+        <input id="oldPw" type="password" placeholder="Password Lama" style="flex:1;min-width:140px;">
+        <input id="newPw" type="password" placeholder="Password Baru (min 6)" style="flex:1;min-width:150px;">
+        <button class="btn-blue" onclick="changePw()">Ubah Password</button>
+      </div>
+      <div class="dim" style="margin-top:.6rem;">Mengubah password akan memperbarui file .env dan state_pool.json otomatis.</div>
     </div>
   </div>
 
   <!-- Live Logs -->
   <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem;">
-      <strong>Pool & Rotation Logs</strong>
-      <span class="small">Auto-refresh tiap 4 detik</span>
+    <div class="card-head">
+      <div class="row" style="gap:.6rem;">
+        <h2>Pool &amp; Rotation Logs</h2>
+        <span class="dim">Auto-refresh 4s</span>
+      </div>
+      <div class="row" style="gap:.45rem;">
+        <input id="logFilter" placeholder="Filter log (cth: akun3)" oninput="renderLogs()" style="width:185px;padding:.34rem .6rem;font-size:.78rem;">
+        <button class="btn-sec btn-sm" id="scrollToggle" onclick="toggleAutoScroll()">Auto-scroll: ON</button>
+      </div>
     </div>
     <pre id="logs">Memuat log...</pre>
   </div>
 </div>
 
+<div id="toast" class="toast"></div>
+
 <script>
 let pendingOAuthAcct = null;
 let settingsLoaded = false;
+let currentFilter = 'ALL';
+let autoScrollLogs = true;
+let rawLogs = '';
+let fullApiKey = '';
+let maskKey = false;
+let toastTimer = null;
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(msg) {
+  if (!msg) return;
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
 
 function fmtMin(sec) {
   if (!sec || sec <= 0) return '-';
@@ -1293,14 +1620,55 @@ function fmtMin(sec) {
   return h > 0 ? `${h}j ${m % 60}m` : `${m}m`;
 }
 
-async function post(url, body = {}) {
+function setFilter(f) {
+  currentFilter = f;
+  document.querySelectorAll('.pill-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.filter === f);
+  });
+  refresh();
+}
+
+function toggleKey() {
+  maskKey = !maskKey;
+  document.getElementById('keyVisBtn').textContent = maskKey ? 'Show' : 'Hide';
+  renderKey();
+}
+
+function renderKey() {
+  const el = document.getElementById('unifiedKey');
+  if (!fullApiKey) { el.textContent = '-'; return; }
+  el.textContent = maskKey
+    ? fullApiKey.slice(0, 10) + '••••••••••••' + fullApiKey.slice(-4)
+    : fullApiKey;
+}
+
+function toggleAutoScroll() {
+  autoScrollLogs = !autoScrollLogs;
+  document.getElementById('scrollToggle').textContent = 'Auto-scroll: ' + (autoScrollLogs ? 'ON' : 'OFF');
+}
+
+function renderLogs() {
+  const pre = document.getElementById('logs');
+  const q = (document.getElementById('logFilter').value || '').trim().toLowerCase();
+  const txt = q
+    ? rawLogs.split('\\n').filter(ln => ln.toLowerCase().includes(q)).join('\\n')
+    : rawLogs;
+  const atBottom = autoScrollLogs || (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40);
+  pre.textContent = txt || '(Tidak ada log yang cocok)';
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+
+async function post(url, body = {}, toastMsg = '') {
+  if (typeof body === 'string') { toastMsg = body; body = {}; }
   const r = await fetch(url, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body)
   });
-  setTimeout(refresh, 400);
-  return r.json();
+  const data = await r.json();
+  if (toastMsg && data && data.ok !== false) showToast(toastMsg);
+  setTimeout(refresh, 350);
+  return data;
 }
 
 async function saveSettings() {
@@ -1310,41 +1678,44 @@ async function saveSettings() {
     cooldown_minutes: parseInt(document.getElementById('cdMin').value || '360'),
   });
   document.getElementById('cfgMsg').textContent = r.ok ? 'Tersimpan!' : 'Gagal';
+  showToast(r.ok ? 'Jadwal pool diperbarui' : 'Gagal menyimpan jadwal');
 }
 
 async function changePw() {
   const old_password = document.getElementById('oldPw').value;
   const new_password = document.getElementById('newPw').value;
   const r = await post('/api/security/password', {old_password, new_password});
-  document.getElementById('pwMsg').textContent = r.ok ? 'Password berhasil diubah!' : ('Gagal: ' + (r.error || ''));
+  document.getElementById('pwMsg').textContent = r.ok ? 'Berhasil diubah!' : ('Gagal: ' + (r.error || ''));
   if (r.ok) {
     document.getElementById('oldPw').value = '';
     document.getElementById('newPw').value = '';
+    showToast('Password panel diubah');
   }
 }
 
 async function startOAuth() {
   const id = document.getElementById('newAcctId').value.trim();
-  if (!id) { alert('Isi label akun dulu (misal: akun2)'); return; }
-  document.getElementById('oauthMsg').textContent = 'Membuat link OAuth...';
+  if (!id) { showToast('Isi label akun dulu (misal: akun14)'); return; }
+  document.getElementById('oauthMsg').textContent = 'Membuat link...';
   const d = await post('/api/oauth/start', {acct_id: id});
   if (!d.ok) { document.getElementById('oauthMsg').textContent = 'Gagal: ' + (d.error || ''); return; }
   pendingOAuthAcct = d.acct_id;
   document.getElementById('oauthLink').href = d.auth_url;
   document.getElementById('oauthBox').style.display = 'block';
-  document.getElementById('oauthMsg').textContent = 'Link siap untuk "' + d.acct_id + '"!';
+  document.getElementById('oauthMsg').textContent = 'Link siap untuk ' + d.acct_id;
 }
 
 async function submitOAuth() {
   const code = document.getElementById('oauthCode').value.trim();
-  if (!pendingOAuthAcct || !code) { alert('Paste authorization code dulu!'); return; }
+  if (!pendingOAuthAcct || !code) { showToast('Paste authorization code dulu'); return; }
   document.getElementById('oauthMsg').textContent = 'Memverifikasi...';
   const d = await post('/api/oauth/code', {acct_id: pendingOAuthAcct, code});
   if (!d.ok) { document.getElementById('oauthMsg').textContent = 'Gagal: ' + (d.error || ''); return; }
-  document.getElementById('oauthMsg').textContent = 'Akun tersimpan: ' + d.email;
+  document.getElementById('oauthMsg').textContent = 'Tersimpan: ' + d.email;
   document.getElementById('oauthBox').style.display = 'none';
   document.getElementById('oauthCode').value = '';
   document.getElementById('newAcctId').value = '';
+  showToast('Akun ' + d.email + ' ditambahkan');
 }
 
 async function refresh() {
@@ -1352,18 +1723,41 @@ async function refresh() {
     const r = await fetch('/api/status');
     if (r.status === 401) { location.href = '/login'; return; }
     const d = await r.json();
+    const accounts = Object.values(d.accounts || {});
+    const now = d.now || Math.floor(Date.now() / 1000);
+
     const pb = document.getElementById('poolBadge');
-    pb.textContent = d.pool_enabled ? 'ON' : 'OFF';
+    pb.textContent = d.pool_enabled ? 'POOL ON' : 'POOL OFF';
     pb.className = 'badge ' + (d.pool_enabled ? 'ON' : 'OFF');
-    const activeList = Object.values(d.accounts || {})
-      .filter(x => x.status === 'ACTIVE')
-      .map(x => x.id === d.active_account ? `${x.id} (Primary)` : `${x.id} (Hot-Standby)`);
-    document.getElementById('activeSummary').textContent =
-      `Aktif (${activeList.length}/${d.target_active || 2}): ` + (activeList.length ? activeList.join(', ') : 'Tidak ada');
-    document.getElementById('handoverSummary').textContent = d.prewarming_account ? ('| Pre-warming: ' + d.prewarming_account + '...') : '';
+
+    const activeObjs = accounts.filter(x => x.status === 'ACTIVE');
+    const standbyCnt = accounts.filter(x => x.status === 'STANDBY').length;
+    const cdCnt = accounts.filter(x => x.status === 'COOLDOWN').length;
+    const primObj = accounts.find(x => x.id === d.active_account);
+    const activeNames = activeObjs.map(x => x.id === d.active_account ? `${x.id} (Primary)` : `${x.id} (Standby)`);
+
+    document.getElementById('statPool').textContent = `${activeObjs.length} / ${d.target_active || 2} Aktif`;
+    document.getElementById('activeSummary').textContent = activeNames.length ? activeNames.join(', ') : 'Tidak ada backend aktif';
+
+    document.getElementById('statPrimary').textContent = primObj ? primObj.id : '-';
+    document.getElementById('statPrimarySub').textContent = primObj
+      ? `${primObj.email || ''} · ${primObj.vram || 'Ready'}`
+      : 'Menunggu node aktif';
+
+    const hotObjs = activeObjs.filter(x => x.id !== d.active_account);
+    document.getElementById('statPrewarm').textContent = d.prewarming_account
+      ? `Pre-warm: ${d.prewarming_account}`
+      : (hotObjs.length ? `Siap: ${hotObjs.map(x => x.id).join(', ')}` : 'Kosong');
+    document.getElementById('handoverSummary').textContent = d.prewarming_account
+      ? 'Sedang provisioning & load model...'
+      : (hotObjs.length ? 'Failover 0 detik siap' : 'Menunggu top-up hot-standby');
+
+    document.getElementById('statCounts').textContent = `${accounts.length} Akun`;
+    document.getElementById('statCountsSub').textContent = `${activeObjs.length} Active · ${standbyCnt} Standby · ${cdCnt} Cooldown`;
 
     document.getElementById('unifiedUrl').textContent = location.origin + '/v1';
-    document.getElementById('unifiedKey').textContent = d.unified_api_key || '-';
+    fullApiKey = d.unified_api_key || '';
+    renderKey();
     document.getElementById('modelId').textContent = d.model_id || '-';
 
     if (!settingsLoaded) {
@@ -1373,50 +1767,64 @@ async function refresh() {
       settingsLoaded = true;
     }
 
+    const rank = a => a.id === d.active_account ? 0 : (a.status === 'ACTIVE' ? 1 : (a.status === 'PREWARMING' ? 2 : (a.status === 'STANDBY' ? 3 : 4)));
+    const sorted = [...accounts].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id, undefined, {numeric: true}));
+    const filtered = sorted.filter(a => currentFilter === 'ALL' || a.status === currentFilter);
+
     const tbody = document.getElementById('acctRows');
     tbody.innerHTML = '';
-    const now = d.now || Math.floor(Date.now() / 1000);
-    Object.values(d.accounts || {}).forEach(a => {
-      const tr = document.createElement('tr');
-      let timeInfo = '-';
-      if (a.status === 'ACTIVE' && a.started_at) {
-        const up = now - a.started_at;
-        const left = (d.rotate_minutes * 60) - up;
-        timeInfo = `Aktif ${fmtMin(up)} (rotasi dlm ${left > 0 ? fmtMin(left) : 'segera'})`;
-      } else if (a.status === 'COOLDOWN' && a.cooldown_until > now) {
-        timeInfo = `Sisa CD ${fmtMin(a.cooldown_until - now)}`;
-      }
-      const roleTag = a.status === 'ACTIVE'
-        ? (a.id === d.active_account ? '<span class="badge PRIMARY">PRIMARY</span>' : '<span class="badge HOT">HOT-STANDBY</span>')
-        : '';
-      tr.innerHTML = `
-        <td><strong>${a.id}</strong></td>
-        <td class="small">${a.email || '-'}</td>
-        <td><span class="badge ${a.status}">${a.status}</span>${roleTag}${a.last_error ? '<div class="small" style="color:#f87171">'+a.last_error.slice(0,60)+'</div>' : ''}</td>
-        <td class="small">${timeInfo}</td>
-        <td class="small">${a.vram || '-'}</td>
-        <td>
-          ${a.status === 'ACTIVE' && a.id !== d.active_account ? `<button class="btn-blue" onclick="post('/api/acct/promote',{acct_id:'${a.id}'})">Jadikan Primary</button>` : ''}
-          ${a.status !== 'ACTIVE' && a.status !== 'PREWARMING' ? `<button class="btn-on" onclick="post('/api/acct/activate',{acct_id:'${a.id}'})">Aktifkan</button>` : ''}
-          ${a.status === 'COOLDOWN' ? `<button class="btn-sec" onclick="post('/api/acct/reset-cd',{acct_id:'${a.id}'})">Reset CD</button>` : ''}
-          ${a.status === 'ACTIVE' ? `<button class="btn-off" onclick="post('/api/acct/stop',{acct_id:'${a.id}'})">Stop</button>` : ''}
-          <button class="btn-amber" onclick="if(confirm('Force Stop semua VM Colab di akun ${a.id}?')) post('/api/acct/force-stop',{acct_id:'${a.id}'})">Force Stop</button>
-          <button class="btn-sec" style="background:#7f1d1d" onclick="if(confirm('Hapus akun ${a.id}?')) post('/api/acct/delete',{acct_id:'${a.id}'})">Hapus</button>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="small" style="text-align:center;padding:1.25rem;">Tidak ada akun pada filter ini.</td></tr>';
+    } else {
+      filtered.forEach(a => {
+        const tr = document.createElement('tr');
+        let timeInfo = '-';
+        if (a.status === 'ACTIVE' && a.started_at) {
+          const up = now - a.started_at;
+          const left = (d.rotate_minutes * 60) - up;
+          timeInfo = `Aktif ${fmtMin(up)} · rotasi ${left > 0 ? fmtMin(left) : 'segera'}`;
+        } else if (a.status === 'COOLDOWN' && a.cooldown_until > now) {
+          timeInfo = `Sisa CD ${fmtMin(a.cooldown_until - now)}`;
+        }
+        const roleTag = a.status === 'ACTIVE'
+          ? (a.id === d.active_account ? '<span class="badge PRIMARY">PRIMARY</span>' : '<span class="badge HOT">HOT-STANDBY</span>')
+          : '';
+        const errHtml = a.last_error
+          ? `<div class="err-note" title="${esc(a.last_error)}">${esc(a.last_error)}</div>`
+          : '';
+        const aidJs = esc(a.id);
+        tr.innerHTML = `
+          <td><span class="acct-name">${esc(a.id)}</span></td>
+          <td class="small">${esc(a.email || '-')}</td>
+          <td><span class="badge ${esc(a.status)}">${esc(a.status)}</span>${roleTag}${errHtml}</td>
+          <td class="small num">${esc(timeInfo)}</td>
+          <td class="small num">${esc(a.vram || '-')}</td>
+          <td>
+            <div class="actions-cell">
+              ${a.status === 'ACTIVE' && a.id !== d.active_account ? `<button class="btn-blue btn-sm" onclick="post('/api/acct/promote',{acct_id:'${aidJs}'},'Dipromosikan ke Primary')">Jadikan Primary</button>` : ''}
+              ${a.status !== 'ACTIVE' && a.status !== 'PREWARMING' ? `<button class="btn-on btn-sm" onclick="post('/api/acct/activate',{acct_id:'${aidJs}'},'Mengaktifkan ${aidJs}...')">Aktifkan</button>` : ''}
+              ${a.status === 'COOLDOWN' ? `<button class="btn-sec btn-sm" onclick="post('/api/acct/reset-cd',{acct_id:'${aidJs}'},'Cooldown ${aidJs} direset')">Reset CD</button>` : ''}
+              ${a.status === 'ACTIVE' ? `<button class="btn-off btn-sm" onclick="post('/api/acct/stop',{acct_id:'${aidJs}'},'Menghentikan ${aidJs}...')">Stop</button>` : ''}
+              <button class="btn-amber btn-sm" onclick="if(confirm('Force Stop semua VM Colab di akun ${aidJs}?')) post('/api/acct/force-stop',{acct_id:'${aidJs}'},'Force Stop ${aidJs}...')">Force Stop</button>
+              <button class="btn-danger btn-sm" onclick="if(confirm('Hapus akun ${aidJs}?')) post('/api/acct/delete',{acct_id:'${aidJs}'},'Menghapus ${aidJs}...')">Hapus</button>
+            </div>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
 
-    const pre = document.getElementById('logs');
-    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-    pre.textContent = d.logs || '(Belum ada log)';
-    if (atBottom) pre.scrollTop = pre.scrollHeight;
+    rawLogs = d.logs || '(Belum ada log)';
+    renderLogs();
   } catch (e) {}
 }
 
 function copyEl(id) {
-  const txt = document.getElementById(id).textContent;
-  if (txt && txt !== '-') navigator.clipboard.writeText(txt);
+  const txt = id === 'unifiedKey' ? fullApiKey : document.getElementById(id).textContent;
+  if (txt && txt !== '-') {
+    navigator.clipboard.writeText(txt);
+    showToast('Disalin ke clipboard');
+  }
 }
 
 refresh();
