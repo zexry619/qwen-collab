@@ -325,6 +325,7 @@ def default_account(acct_id, email=""):
 def load_state():
     default = {
         "pool_enabled": True,
+        "target_active": 2,
         "panel_password": PANEL_PASSWORD,
         "unified_api_key": os.environ.get("UNIFIED_API_KEY") or ("sk-qwen4-" + secrets.token_hex(16)),
         "model_id": "/content/models/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf",
@@ -339,6 +340,7 @@ def load_state():
             with open(STATE_FILE) as f:
                 saved = json.load(f)
             default.update(saved)
+            default["target_active"] = max(1, min(4, int(default.get("target_active", 2))))
             if not default.get("panel_password"):
                 default["panel_password"] = PANEL_PASSWORD
             # Recover any orphaned PREWARMING state left behind by a service restart
@@ -460,6 +462,7 @@ def force_stop_account(acct_id):
             STATE["active_account"] = ""
         if STATE.get("prewarming_account") == acct_id:
             STATE["prewarming_account"] = ""
+        ensure_primary_valid_locked()
         save_state()
     pool_log(f"[{acct_id}] FORCE STOP selesai -> STANDBY.")
 
@@ -496,6 +499,7 @@ def stop_account_vm(acct_id, put_cooldown=True):
                 a["cooldown_until"] = 0
             if STATE.get("active_account") == acct_id:
                 STATE["active_account"] = ""
+            ensure_primary_valid_locked()
             save_state()
 
 
@@ -673,14 +677,60 @@ def deploy_account_sync(acct_id):
         return False, "", "", err
 
 
-def pick_next_account(exclude_id=""):
+def get_active_ids_locked():
+    """Return active account IDs with Primary first, then newest Hot-Standby accounts."""
+    prim = STATE.get("active_account", "")
+    actives = [
+        (aid, a.get("started_at", 0))
+        for aid, a in STATE["accounts"].items()
+        if a.get("status") == "ACTIVE" and a.get("public_url")
+    ]
+    actives.sort(key=lambda x: (0 if x[0] == prim else 1, -x[1]))
+    return [aid for aid, _ in actives]
+
+
+def ensure_primary_valid_locked(exclude_id=""):
+    """Ensure STATE['active_account'] points to a live ACTIVE account if any exist."""
+    cur = STATE.get("active_account", "")
+    cur_a = STATE["accounts"].get(cur) if cur else None
+    if cur and cur != exclude_id and cur_a and cur_a.get("status") == "ACTIVE" and cur_a.get("public_url"):
+        return cur
+    for aid, a in sorted(STATE["accounts"].items(), key=lambda kv: -kv[1].get("started_at", 0)):
+        if aid != exclude_id and a.get("status") == "ACTIVE" and a.get("public_url"):
+            STATE["active_account"] = aid
+            return aid
+    STATE["active_account"] = ""
+    return ""
+
+
+def promote_next_active(failed_id="", reason=""):
+    """Immediately promote a surviving Hot-Standby ACTIVE account to Primary without waiting for VM stop."""
+    with LOCK:
+        old_prim = STATE.get("active_account", "")
+        new_prim = ensure_primary_valid_locked(exclude_id=failed_id)
+        if new_prim and new_prim != old_prim:
+            save_state()
+        else:
+            new_prim = ""
+    if new_prim:
+        msg = f"INSTANT FAILOVER PRIMARY -> '{new_prim}'!"
+        if reason:
+            msg += f" ({reason})"
+        pool_log(msg)
+    return new_prim
+
+
+def pick_next_account(exclude_ids=None):
     """Pick the best standby account (not in cooldown, least recently used)."""
+    if isinstance(exclude_ids, str):
+        excl = {exclude_ids} if exclude_ids else set()
+    else:
+        excl = set(exclude_ids or [])
     now = int(time.time())
     candidates = []
-    fallback_cd = []
     with LOCK:
         for aid, a in STATE["accounts"].items():
-            if aid == exclude_id:
+            if aid in excl:
                 continue
             # Clear expired cooldowns
             if a["status"] == "COOLDOWN" and a.get("cooldown_until", 0) <= now:
@@ -688,8 +738,6 @@ def pick_next_account(exclude_id=""):
                 a["cooldown_until"] = 0
             if a["status"] in ("STANDBY", "ERROR"):
                 candidates.append((a.get("last_used_at", 0), aid))
-            elif a["status"] == "COOLDOWN":
-                fallback_cd.append((a.get("cooldown_until", 0), aid))
         save_state()
     if candidates:
         candidates.sort()
@@ -697,19 +745,37 @@ def pick_next_account(exclude_id=""):
     return None
 
 
-def perform_handover(target_id=None, reason="scheduled rotation"):
-    """Pre-warm next account, atomically switch active_account, then stop old account into cooldown."""
+def perform_handover(target_id=None, reason="scheduled rotation", replace_id="__AUTO__", make_primary=True):
+    """Deploy/promote target_id in serialized fashion; optionally retire replace_id into cooldown."""
     global HANDOVER_IN_PROGRESS
+    # Fast-path: if target_id is already ACTIVE, promote it in 0ms without launching another VM
+    if target_id:
+        with LOCK:
+            ta = STATE["accounts"].get(target_id)
+            if ta and ta.get("status") == "ACTIVE" and ta.get("public_url"):
+                if make_primary and STATE.get("active_account") != target_id:
+                    STATE["active_account"] = target_id
+                    save_state()
+                    pool_log(f"PRIMARY SWITCHED -> '{target_id}' (Hot-Standby dipromosikan, 0 detik downtime)!")
+                return True
+
     if not HANDOVER_LOCK.acquire(blocking=False):
         return False
     HANDOVER_IN_PROGRESS = True
     try:
         with LOCK:
-            old_id = STATE.get("active_account", "")
+            active_ids = get_active_ids_locked()
+            cur_primary = STATE.get("active_account", "")
+            target_active = max(1, min(4, int(STATE.get("target_active", 2))))
+            if replace_id == "__AUTO__":
+                # Rotate Primary (or oldest standby if manually activating when full)
+                replace_id = cur_primary if (len(active_ids) >= target_active and cur_primary) else None
+                if target_id and len(active_ids) >= target_active and active_ids:
+                    non_prim = [aid for aid in reversed(active_ids) if aid != cur_primary]
+                    replace_id = non_prim[0] if non_prim else active_ids[-1]
             if not target_id:
-                target_id = pick_next_account(exclude_id=old_id)
-            if not target_id and not old_id:
-                # If NO active account and all are in cooldown, try the one whose cooldown is closest (if only 1 account exists)
+                target_id = pick_next_account(exclude_ids=active_ids)
+            if not target_id and not active_ids:
                 accts = STATE["accounts"]
                 if len(accts) == 1:
                     only_id = next(iter(accts.keys()))
@@ -717,15 +783,16 @@ def perform_handover(target_id=None, reason="scheduled rotation"):
                         target_id = only_id
 
         if not target_id:
-            pool_log(f"Handover ({reason}): tidak ada akun standby tersedia (akun lain sedang cooldown atau belum ditambahkan).")
+            pool_log(f"Handover ({reason}): tidak ada akun standby tersedia (akun lain sedang active/cooldown).")
             return False
 
-        pool_log(f"Handover ({reason}): pre-warming '{target_id}' (active saat ini: '{old_id or 'none'}')...")
+        pool_log(f"Handover ({reason}): pre-warming '{target_id}' (active pool: {active_ids or ['none']}, primary: '{cur_primary or 'none'}')...")
         ok, pub_url, vram, err = deploy_account_sync(target_id)
         if not ok:
             return False
 
         now = int(time.time())
+        promoted_msg = ""
         with LOCK:
             a = STATE["accounts"].get(target_id)
             if a:
@@ -738,16 +805,23 @@ def perform_handover(target_id=None, reason="scheduled rotation"):
                 a["fail_count"] = 0
                 a["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 a["last_error"] = ""
-            STATE["active_account"] = target_id
             STATE["prewarming_account"] = ""
+            cur_p = STATE.get("active_account", "")
+            cur_pa = STATE["accounts"].get(cur_p) if cur_p else None
+            cur_p_valid = bool(cur_p and cur_p != replace_id and cur_pa and cur_pa.get("status") == "ACTIVE" and cur_pa.get("public_url"))
+            if make_primary or not cur_p_valid:
+                STATE["active_account"] = target_id
+                promoted_msg = f"TRAFFIC PRIMARY -> '{target_id}' ({pub_url})!"
+            else:
+                promoted_msg = f"HOT-STANDBY ACTIVE -> '{target_id}' ({pub_url}) (Primary tetap: '{cur_p}')!"
             save_state()
-        pool_log(f"TRAFFIC SWITCHED -> '{target_id}' ({pub_url})!")
+        pool_log(promoted_msg)
 
-        if old_id and old_id != target_id:
-            pool_log(f"Menunggu 15 detik agar request berjalan di '{old_id}' selesai sebelum stop...")
+        if replace_id and replace_id != target_id:
+            pool_log(f"Menunggu 15 detik agar request berjalan di '{replace_id}' selesai sebelum stop...")
             time.sleep(15)
-            stop_account_vm(old_id, put_cooldown=True)
-            pool_log(f"'{old_id}' dihentikan & masuk COOLDOWN.")
+            stop_account_vm(replace_id, put_cooldown=True)
+            pool_log(f"'{replace_id}' dihentikan & masuk COOLDOWN.")
         return True
     finally:
         with LOCK:
@@ -814,7 +888,7 @@ def pool_manager_loop():
         time.sleep(20)
         now = time.time()
 
-        # Refresh expired cooldown statuses
+        # Refresh expired cooldown statuses & ensure primary is valid if any active exists
         with LOCK:
             changed = False
             for a in STATE["accounts"].values():
@@ -822,65 +896,97 @@ def pool_manager_loop():
                     a["status"] = "STANDBY"
                     a["cooldown_until"] = 0
                     changed = True
-            if changed:
+            old_prim = STATE.get("active_account", "")
+            new_prim = ensure_primary_valid_locked()
+            if changed or new_prim != old_prim:
                 save_state()
             pool_on = STATE.get("pool_enabled", False)
+            target_active = max(1, min(4, int(STATE.get("target_active", 2))))
             active_id = STATE.get("active_account", "")
+            active_ids = get_active_ids_locked()
             rot_sec = int(STATE.get("rotate_minutes", 180)) * 60
 
-        if not pool_on or HANDOVER_IN_PROGRESS:
+        if not pool_on:
             continue
 
-        # Case 1: No active account -> start one!
-        if not active_id or active_id not in STATE["accounts"]:
-            nxt = pick_next_account()
-            if nxt:
-                threading.Thread(target=perform_handover, args=(nxt, "auto-start empty pool"), daemon=True).start()
+        # Case 1: Fast HTTP health check every 2 minutes across ALL ACTIVE accounts
+        if active_ids and (now - last_http_chk >= 120):
+            last_http_chk = now
+            for aid in active_ids:
+                ok = fast_http_health(aid)
+                if ok:
+                    with LOCK:
+                        if aid in STATE["accounts"]:
+                            STATE["accounts"][aid]["fail_count"] = 0
+                            STATE["accounts"][aid]["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                            save_state()
+                else:
+                    with LOCK:
+                        a = STATE["accounts"].get(aid)
+                        fc = 0
+                        if a:
+                            a["fail_count"] = a.get("fail_count", 0) + 1
+                            fc = a["fail_count"]
+                            save_state()
+                    pool_log(f"[{aid}] Health check HTTP gagal ({fc}/2)")
+                    if fc >= 2:
+                        pool_log(f"[{aid}] Terdeteksi MATI! Memindahkan primary & membersihkan VM...")
+                        with LOCK:
+                            dead_a = STATE["accounts"].get(aid)
+                            if dead_a:
+                                dead_a["public_url"] = ""
+                                dead_a["status"] = "COOLDOWN"
+                                dead_a["cooldown_until"] = int(time.time()) + int(STATE.get("cooldown_minutes", 360)) * 60
+                            save_state()
+                        if aid == STATE.get("active_account"):
+                            promote_next_active(failed_id=aid, reason=f"{aid} health fail 2x")
+                        threading.Thread(target=stop_account_vm, args=(aid, True), daemon=True).start()
+
+        # Case 2: Colab kernel keep-alive every 8 minutes across ALL ACTIVE accounts
+        if active_ids and (now - last_kernel_ping >= 480):
+            last_kernel_ping = now
+            for aid in active_ids:
+                ok = kernel_keepalive(aid)
+                pool_log(f"[{aid}] Kernel keep-alive: {'OK' if ok else 'WARN'}")
+
+        if HANDOVER_IN_PROGRESS:
             continue
 
-        # Case 2: Proactive pre-warm rotation before session limit!
-        with LOCK:
-            a = STATE["accounts"].get(active_id)
-            started_at = a.get("started_at", 0) if a else 0
-        if started_at > 0 and (now - started_at) >= rot_sec:
-            nxt = pick_next_account(exclude_id=active_id)
+        # Case 3: Top-up active pool if below target_active (Primary + Hot-Standby)
+        if len(active_ids) < target_active:
+            nxt = pick_next_account(exclude_ids=active_ids)
             if nxt:
-                pool_log(f"[{active_id}] Mencapai batas rotasi ({int((now-started_at)//60)} menit) -> memulai pre-warm '{nxt}'!")
-                threading.Thread(target=perform_handover, args=(nxt, "proactive rotation"), daemon=True).start()
+                reason = "auto-start empty pool" if not active_ids else f"hot-standby top-up ({len(active_ids)}/{target_active})"
+                make_prim = (len(active_ids) == 0)
+                threading.Thread(
+                    target=perform_handover,
+                    args=(nxt, reason, None, make_prim),
+                    daemon=True
+                ).start()
                 continue
 
-        # Case 3: Fast HTTP health check every 2 minutes
-        if now - last_http_chk >= 120:
-            last_http_chk = now
-            ok = fast_http_health(active_id)
-            if ok:
-                with LOCK:
-                    if active_id in STATE["accounts"]:
-                        STATE["accounts"][active_id]["fail_count"] = 0
-                        STATE["accounts"][active_id]["last_ping"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                        save_state()
-            else:
-                with LOCK:
-                    a = STATE["accounts"].get(active_id)
-                    fc = 0
-                    if a:
-                        a["fail_count"] = a.get("fail_count", 0) + 1
-                        fc = a["fail_count"]
-                        save_state()
-                pool_log(f"[{active_id}] Health check HTTP gagal ({fc}/2)")
-                if fc >= 2:
-                    pool_log(f"[{active_id}] Terdeteksi MATI! Menandai cooldown & failover ke akun berikutnya...")
-                    stop_account_vm(active_id, put_cooldown=True)
-                    nxt = pick_next_account(exclude_id=active_id)
-                    if nxt:
-                        threading.Thread(target=perform_handover, args=(nxt, "reactive failover"), daemon=True).start()
-                    continue
-
-        # Case 4: Colab kernel keep-alive every 8 minutes
-        if now - last_kernel_ping >= 480:
-            last_kernel_ping = now
-            ok = kernel_keepalive(active_id)
-            pool_log(f"[{active_id}] Kernel keep-alive: {'OK' if ok else 'WARN'}")
+        # Case 4: Proactive pre-warm rotation for any ACTIVE account reaching rotate_minutes
+        oldest_expired = None
+        oldest_up = 0
+        with LOCK:
+            for aid in active_ids:
+                a = STATE["accounts"].get(aid)
+                st_at = a.get("started_at", 0) if a else 0
+                if st_at > 0 and (now - st_at) >= rot_sec and (now - st_at) > oldest_up:
+                    oldest_up = now - st_at
+                    oldest_expired = aid
+        if oldest_expired:
+            nxt = pick_next_account(exclude_ids=active_ids)
+            if nxt:
+                pool_log(f"[{oldest_expired}] Mencapai batas rotasi ({int(oldest_up//60)} menit) -> memulai pre-warm '{nxt}'!")
+                # If expired account is Primary, promote surviving standby or let new one take over
+                is_prim = (oldest_expired == STATE.get("active_account"))
+                threading.Thread(
+                    target=perform_handover,
+                    args=(nxt, f"proactive rotation ({oldest_expired})", oldest_expired, is_prim),
+                    daemon=True
+                ).start()
+                continue
 
 
 # --- OAuth2 Multi-Account Login from Web ---
@@ -991,6 +1097,8 @@ DASHBOARD_HTML = """<!doctype html>
   .ACTIVE, .ON { background:#14532d; color:#86efac; }
   .PREWARMING { background:#713f12; color:#fde047; }
   .STANDBY { background:#1e3a8a; color:#93c5fd; }
+  .PRIMARY { background:#0284c7; color:#ffffff; margin-left:.35rem; }
+  .HOT { background:#334155; color:#cbd5e1; margin-left:.35rem; }
   .COOLDOWN, .OFF, .ERROR { background:#7f1d1d; color:#fca5a5; }
   .row { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.65rem; align-items:center; }
   input { padding:.5rem .7rem; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; font-size:.88rem; }
@@ -1046,6 +1154,8 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
 
     <div class="row" style="margin-top:.9rem;padding-top:.75rem;border-top:1px solid #334155;">
+      <span class="small">Target Akun Aktif:</span>
+      <input id="targetAct" type="number" min="1" max="4" style="width:60px;" title="Jumlah akun Colab aktif bersamaan (2 = 1 Primary + 1 Hot-Standby)">
       <span class="small">Rotasi Proaktif (menit):</span>
       <input id="rotMin" type="number" min="30" max="660" style="width:75px;">
       <span class="small">Cooldown Akun (menit):</span>
@@ -1057,7 +1167,7 @@ DASHBOARD_HTML = """<!doctype html>
 
   <!-- Accounts Pool Table -->
   <div class="card">
-    <h2>Daftar Akun Google Colab (1 Aktif, Lainnya Standby / Cooldown)</h2>
+    <h2>Daftar Akun Google Colab (Primary + Hot-Standby / Cooldown)</h2>
     <div style="overflow-x:auto;">
       <table>
         <thead><tr><th>Akun</th><th>Email</th><th>Status</th><th>Uptime / Cooldown</th><th>VRAM</th><th>Aksi</th></tr></thead>
@@ -1130,6 +1240,7 @@ async function post(url, body = {}) {
 
 async function saveSettings() {
   const r = await post('/api/pool/settings', {
+    target_active: parseInt(document.getElementById('targetAct').value || '2'),
     rotate_minutes: parseInt(document.getElementById('rotMin').value || '180'),
     cooldown_minutes: parseInt(document.getElementById('cdMin').value || '360'),
   });
@@ -1179,7 +1290,11 @@ async function refresh() {
     const pb = document.getElementById('poolBadge');
     pb.textContent = d.pool_enabled ? 'ON' : 'OFF';
     pb.className = 'badge ' + (d.pool_enabled ? 'ON' : 'OFF');
-    document.getElementById('activeSummary').textContent = 'Aktif: ' + (d.active_account || 'Tidak ada');
+    const activeList = Object.values(d.accounts || {})
+      .filter(x => x.status === 'ACTIVE')
+      .map(x => x.id === d.active_account ? `${x.id} (Primary)` : `${x.id} (Hot-Standby)`);
+    document.getElementById('activeSummary').textContent =
+      `Aktif (${activeList.length}/${d.target_active || 2}): ` + (activeList.length ? activeList.join(', ') : 'Tidak ada');
     document.getElementById('handoverSummary').textContent = d.prewarming_account ? ('| Pre-warming: ' + d.prewarming_account + '...') : '';
 
     document.getElementById('unifiedUrl').textContent = location.origin + '/v1';
@@ -1187,6 +1302,7 @@ async function refresh() {
     document.getElementById('modelId').textContent = d.model_id || '-';
 
     if (!settingsLoaded) {
+      document.getElementById('targetAct').value = d.target_active || 2;
       document.getElementById('rotMin').value = d.rotate_minutes;
       document.getElementById('cdMin').value = d.cooldown_minutes;
       settingsLoaded = true;
@@ -1205,13 +1321,17 @@ async function refresh() {
       } else if (a.status === 'COOLDOWN' && a.cooldown_until > now) {
         timeInfo = `Sisa CD ${fmtMin(a.cooldown_until - now)}`;
       }
+      const roleTag = a.status === 'ACTIVE'
+        ? (a.id === d.active_account ? '<span class="badge PRIMARY">PRIMARY</span>' : '<span class="badge HOT">HOT-STANDBY</span>')
+        : '';
       tr.innerHTML = `
         <td><strong>${a.id}</strong></td>
         <td class="small">${a.email || '-'}</td>
-        <td><span class="badge ${a.status}">${a.status}</span>${a.last_error ? '<div class="small" style="color:#f87171">'+a.last_error.slice(0,60)+'</div>' : ''}</td>
+        <td><span class="badge ${a.status}">${a.status}</span>${roleTag}${a.last_error ? '<div class="small" style="color:#f87171">'+a.last_error.slice(0,60)+'</div>' : ''}</td>
         <td class="small">${timeInfo}</td>
         <td class="small">${a.vram || '-'}</td>
         <td>
+          ${a.status === 'ACTIVE' && a.id !== d.active_account ? `<button class="btn-blue" onclick="post('/api/acct/promote',{acct_id:'${a.id}'})">Jadikan Primary</button>` : ''}
           ${a.status !== 'ACTIVE' && a.status !== 'PREWARMING' ? `<button class="btn-on" onclick="post('/api/acct/activate',{acct_id:'${a.id}'})">Aktifkan</button>` : ''}
           ${a.status === 'COOLDOWN' ? `<button class="btn-sec" onclick="post('/api/acct/reset-cd',{acct_id:'${a.id}'})">Reset CD</button>` : ''}
           ${a.status === 'ACTIVE' ? `<button class="btn-off" onclick="post('/api/acct/stop',{acct_id:'${a.id}'})">Stop</button>` : ''}
@@ -1286,73 +1406,118 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         with LOCK:
             expected = STATE.get("unified_api_key", "")
-            active_id = STATE.get("active_account", "")
-            acct = STATE["accounts"].get(active_id) if active_id else None
-            target_url = acct.get("public_url", "") if acct else ""
+            candidates = [
+                (aid, STATE["accounts"][aid]["public_url"])
+                for aid in get_active_ids_locked()
+            ]
 
         if not expected or not hmac.compare_digest(auth, f"Bearer {expected}"):
             self.send_json(401, {"error": {"message": "Invalid API Key", "type": "invalid_request_error"}})
             return
 
-        if not target_url:
+        if not candidates:
             self.send_json(503, {"error": {"message": "No active Colab T4 backend available (pool is starting or offline).", "type": "server_error"}})
             return
 
         length = int(self.headers.get("Content-Length", "0"))
         req_body = self.rfile.read(length) if length > 0 else None
 
-        parsed = urllib.parse.urlparse(target_url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        ctx = ssl.create_default_context() if parsed.scheme == "https" else None
-        conn = conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=300, context=ctx) if ctx else conn_cls(parsed.hostname, parsed.port or 80, timeout=300)
+        headers_sent = False
+        failed_ids = []
+        last_err = None
 
-        fwd_headers = {
-            "Host": parsed.netloc,
-            "Authorization": f"Bearer {expected}",
-            "Accept": self.headers.get("Accept", "*/*"),
-        }
-        if self.headers.get("Content-Type"):
-            fwd_headers["Content-Type"] = self.headers["Content-Type"]
-        if req_body is not None:
-            fwd_headers["Content-Length"] = str(len(req_body))
+        for idx, (cand_id, target_url) in enumerate(candidates):
+            parsed = urllib.parse.urlparse(target_url)
+            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            ctx = ssl.create_default_context() if parsed.scheme == "https" else None
+            conn = (
+                conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=300, context=ctx)
+                if ctx else
+                conn_cls(parsed.hostname, parsed.port or 80, timeout=300)
+            )
+            fwd_headers = {
+                "Host": parsed.netloc,
+                "Authorization": f"Bearer {expected}",
+                "Accept": self.headers.get("Accept", "*/*"),
+            }
+            if self.headers.get("Content-Type"):
+                fwd_headers["Content-Type"] = self.headers["Content-Type"]
+            if req_body is not None:
+                fwd_headers["Content-Length"] = str(len(req_body))
 
-        try:
-            conn.request(method, self.path, body=req_body, headers=fwd_headers)
-            resp = conn.getresponse()
-            self.send_response(resp.status, resp.reason)
-            ct = resp.getheader("Content-Type") or "application/json"
-            self.send_header("Content-Type", ct)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Connection", "close")
-            cl = resp.getheader("Content-Length")
-            is_chunked = (cl is None) or ("text/event-stream" in ct)
-            if is_chunked:
-                self.send_header("Transfer-Encoding", "chunked")
-            else:
-                self.send_header("Content-Length", cl)
-            self.end_headers()
-            while True:
-                chunk = resp.read1(4096)
-                if not chunk:
-                    break
+            try:
+                conn.request(method, self.path, body=req_body, headers=fwd_headers)
+                resp = conn.getresponse()
+
+                # Failover seamlessly to Hot-Standby if upstream proxy/tunnel returns 502/503/504/52x/530
+                if resp.status in (502, 503, 504, 520, 521, 522, 523, 524, 530) and (idx + 1) < len(candidates):
+                    last_err = f"HTTP {resp.status} {resp.reason}"
+                    failed_ids.append(cand_id)
+                    pool_log(f"[proxy] Upstream {last_err} di '{cand_id}', instant failover ke '{candidates[idx + 1][0]}'...")
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                    continue
+
+                if idx > 0:
+                    # Hot-Standby took over before any client bytes were sent -> promote it to Primary!
+                    with LOCK:
+                        if STATE["accounts"].get(cand_id, {}).get("status") == "ACTIVE":
+                            STATE["active_account"] = cand_id
+                        for fid in failed_ids:
+                            fa = STATE["accounts"].get(fid)
+                            if fa:
+                                fa["fail_count"] = fa.get("fail_count", 0) + 1
+                        save_state()
+                    pool_log(f"[proxy] Failover 0s sukses: Primary pindah ke '{cand_id}'!")
+
+                self.send_response(resp.status, resp.reason)
+                ct = resp.getheader("Content-Type") or "application/json"
+                self.send_header("Content-Type", ct)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                cl = resp.getheader("Content-Length")
+                is_chunked = (cl is None) or ("text/event-stream" in ct)
                 if is_chunked:
-                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.send_header("Transfer-Encoding", "chunked")
                 else:
-                    self.wfile.write(chunk)
-                self.wfile.flush()
-            if is_chunked:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-        except Exception as e:
-            pool_log(f"[proxy] Upstream error on '{active_id}': {e}")
+                    self.send_header("Content-Length", cl)
+                self.end_headers()
+                headers_sent = True
+
+                while True:
+                    chunk = resp.read1(4096)
+                    if not chunk:
+                        break
+                    if is_chunked:
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    else:
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                if is_chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                return
+            except Exception as e:
+                last_err = e
+                failed_ids.append(cand_id)
+                pool_log(f"[proxy] Upstream error on '{cand_id}': {e}")
+                if headers_sent:
+                    return
+                if (idx + 1) < len(candidates):
+                    pool_log(f"[proxy] Instant failover ke '{candidates[idx + 1][0]}'...")
+                    continue
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if not headers_sent:
             try:
-                self.send_json(502, {"error": {"message": f"Upstream Colab error: {e}", "type": "server_error"}})
-            except Exception:
-                pass
-        finally:
-            try:
-                conn.close()
+                self.send_json(502, {"error": {"message": f"Upstream Colab error: {last_err}", "type": "server_error"}})
             except Exception:
                 pass
 
@@ -1392,6 +1557,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 resp = {
                     "pool_enabled": STATE["pool_enabled"],
+                    "target_active": STATE.get("target_active", 2),
                     "unified_api_key": STATE["unified_api_key"],
                     "model_id": STATE["model_id"],
                     "active_account": STATE["active_account"],
@@ -1459,32 +1625,52 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/pool/on":
             with LOCK:
                 STATE["pool_enabled"] = True
-                active = STATE.get("active_account", "")
+                active_ids = get_active_ids_locked()
+                target_active = max(1, min(4, int(STATE.get("target_active", 2))))
                 save_state()
             pool_log("POOL -> ON")
-            if not active:
-                threading.Thread(target=perform_handover, args=(None, "manual pool ON"), daemon=True).start()
+            if len(active_ids) < target_active:
+                threading.Thread(
+                    target=perform_handover,
+                    args=(None, "manual pool ON", None, len(active_ids) == 0),
+                    daemon=True
+                ).start()
             self.send_json(200, {"ok": True})
         elif path == "/api/pool/off":
             with LOCK:
                 STATE["pool_enabled"] = False
-                active = STATE.get("active_account", "")
+                STATE["active_account"] = ""
+                to_stop = [
+                    aid for aid, a in STATE["accounts"].items()
+                    if a.get("status") == "ACTIVE"
+                ]
                 save_state()
-            pool_log("POOL -> OFF")
-            if active:
-                threading.Thread(target=stop_account_vm, args=(active, False), daemon=True).start()
+            pool_log(f"POOL -> OFF (stopping {len(to_stop)} active VM)")
+            if to_stop:
+                def _stop_all(ids):
+                    for aid in ids:
+                        stop_account_vm(aid, False)
+                threading.Thread(target=_stop_all, args=(to_stop,), daemon=True).start()
             self.send_json(200, {"ok": True})
         elif path == "/api/pool/rotate":
-            threading.Thread(target=perform_handover, args=(None, "manual rotation"), daemon=True).start()
+            with LOCK:
+                cur_prim = STATE.get("active_account", "")
+            threading.Thread(
+                target=perform_handover,
+                args=(None, "manual rotation", cur_prim or None, True),
+                daemon=True
+            ).start()
             self.send_json(200, {"ok": True})
         elif path == "/api/pool/settings":
+            target_act = max(1, min(4, int(data.get("target_active", STATE.get("target_active", 2)))))
             rot = max(30, min(660, int(data.get("rotate_minutes", 180))))
             cd = max(15, min(1440, int(data.get("cooldown_minutes", 360))))
             with LOCK:
+                STATE["target_active"] = target_act
                 STATE["rotate_minutes"] = rot
                 STATE["cooldown_minutes"] = cd
                 save_state()
-            pool_log(f"Jadwal diupdate: rotasi={rot} menit, cooldown={cd} menit")
+            pool_log(f"Jadwal diupdate: target_active={target_act}, rotasi={rot} menit, cooldown={cd} menit")
             self.send_json(200, {"ok": True})
         elif path == "/api/security/password":
             old_pw = data.get("old_password", "")
@@ -1507,6 +1693,9 @@ class Handler(BaseHTTPRequestHandler):
             if cur_tok:
                 VALID_TOKENS.add(cur_tok)
             pool_log("Password panel berhasil diubah dari Web UI.")
+            self.send_json(200, {"ok": True})
+        elif path == "/api/acct/promote":
+            threading.Thread(target=perform_handover, args=(acct_id, "manual promote " + acct_id, None, True), daemon=True).start()
             self.send_json(200, {"ok": True})
         elif path == "/api/acct/activate":
             with LOCK:
