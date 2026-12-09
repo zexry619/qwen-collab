@@ -46,6 +46,7 @@ VALID_TOKENS = set()
 LOCK = threading.RLock()
 OAUTH_FLOWS = {}
 ACTIVE_PROCS = {}  # acct_id -> Popen
+INFLIGHT = {}  # acct_id -> active proxy request count
 HANDOVER_LOCK = threading.Lock()
 HANDOVER_IN_PROGRESS = False
 STOP_EVENT = threading.Event()
@@ -620,13 +621,23 @@ def deploy_account_sync(acct_id):
     try:
         chk = subprocess.run([COLAB_BIN, "sessions"], env=env, capture_output=True, text=True, timeout=30)
         if sess not in chk.stdout:
+            if "[?]" in chk.stdout:
+                pool_log(f"[{acct_id}] Cleaning up orphaned Colab session before provisioning...")
+                try:
+                    subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30)
+                except Exception:
+                    pass
             pool_log(f"[{acct_id}] Provisioning T4 GPU...")
             p_new = subprocess.Popen(
                 [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
             )
-            rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=360, label="colab new")
+            new_lines = []
+            rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=360, label="colab new", on_line=new_lines.append)
             if rc_new != 0:
+                new_out = "\n".join(new_lines)
+                if ("HTTP 502" in new_out or "HTTP 503" in new_out or "HTTP 504" in new_out or "temporarily unavailable" in new_out.lower()) and "Allocation refused" not in new_out:
+                    raise RuntimeError(f"colab new transient backend error (exit {rc_new}) - kapasitas Colab sibuk sementara")
                 raise RuntimeError(f"colab new failed (exit {rc_new}) - kemungkinan akun sedang limit/cooldown GPU")
 
         pool_log(f"[{acct_id}] Running model download & llama-server startup...")
@@ -720,10 +731,12 @@ def deploy_account_sync(acct_id):
             if a:
                 a["status"] = "COOLDOWN"
                 a["last_error"] = err
-                # Full cooldown if colab allocation failed (likely GPU quota limit); shorter 30m retry for transient timeouts
-                is_quota = ("colab new failed" in err.lower()) or ("quota" in err.lower()) or ("limit" in err.lower())
+                # Full cooldown only if Colab refused allocation (quota/limit); 15m retry for transient 502/503/504 or timeouts
+                el = err.lower()
+                is_transient = ("transient" in el) or ("timed out" in el) or ("lost connection" in el)
+                is_quota = (not is_transient) and (("colab new failed" in el) or ("quota" in el) or ("limit" in el))
                 full_cd = int(STATE.get("cooldown_minutes", 180)) * 60
-                a["cooldown_until"] = now + (full_cd if is_quota else min(1800, full_cd))
+                a["cooldown_until"] = now + (full_cd if is_quota else min(900 if is_transient else 1200, full_cd))
             if STATE.get("prewarming_account") == acct_id:
                 STATE["prewarming_account"] = ""
             save_state()
@@ -1878,9 +1891,15 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         with LOCK:
             expected = STATE.get("unified_api_key", "")
+            prim_id = STATE.get("active_account", "")
+            active_ids = get_active_ids_locked()
+            if method == "POST":
+                # Prefer idle backends (least inflight) so parallel requests use Hot-Standby
+                # without queueing on -np 1 or thrashing Primary's KV cache.
+                active_ids.sort(key=lambda aid: (INFLIGHT.get(aid, 0), 0 if aid == prim_id else 1))
             candidates = [
                 (aid, STATE["accounts"][aid]["public_url"])
-                for aid in get_active_ids_locked()
+                for aid in active_ids
             ]
 
         if not expected or not hmac.compare_digest(auth, f"Bearer {expected}"):
@@ -1903,9 +1922,9 @@ class Handler(BaseHTTPRequestHandler):
             conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
             ctx = ssl.create_default_context() if parsed.scheme == "https" else None
             conn = (
-                conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=300, context=ctx)
+                conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=600, context=ctx)
                 if ctx else
-                conn_cls(parsed.hostname, parsed.port or 80, timeout=300)
+                conn_cls(parsed.hostname, parsed.port or 80, timeout=600)
             )
             fwd_headers = {
                 "Host": parsed.netloc,
@@ -1917,7 +1936,12 @@ class Handler(BaseHTTPRequestHandler):
             if req_body is not None:
                 fwd_headers["Content-Length"] = str(len(req_body))
 
+            inflight_counted = False
             try:
+                if method == "POST":
+                    with LOCK:
+                        INFLIGHT[cand_id] = INFLIGHT.get(cand_id, 0) + 1
+                    inflight_counted = True
                 conn.request(method, self.path, body=req_body, headers=fwd_headers)
                 resp = conn.getresponse()
 
@@ -1932,8 +1956,8 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     continue
 
-                if idx > 0:
-                    # Hot-Standby took over before any client bytes were sent -> promote it to Primary!
+                if failed_ids:
+                    # Hot-Standby took over after an earlier candidate failed -> promote it to Primary!
                     with LOCK:
                         if STATE["accounts"].get(cand_id, {}).get("status") == "ACTIVE":
                             STATE["active_account"] = cand_id
@@ -1944,34 +1968,38 @@ class Handler(BaseHTTPRequestHandler):
                         save_state()
                     pool_log(f"[proxy] Failover 0s sukses: Primary pindah ke '{cand_id}'!")
 
-                self.send_response(resp.status, resp.reason)
-                ct = resp.getheader("Content-Type") or "application/json"
-                self.send_header("Content-Type", ct)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Connection", "close")
-                cl = resp.getheader("Content-Length")
-                is_chunked = (cl is None) or ("text/event-stream" in ct)
-                if is_chunked:
-                    self.send_header("Transfer-Encoding", "chunked")
-                else:
-                    self.send_header("Content-Length", cl)
-                self.end_headers()
-                headers_sent = True
-
-                while True:
-                    chunk = resp.read1(4096)
-                    if not chunk:
-                        break
+                try:
+                    self.send_response(resp.status, resp.reason)
+                    ct = resp.getheader("Content-Type") or "application/json"
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    cl = resp.getheader("Content-Length")
+                    is_chunked = (cl is None) or ("text/event-stream" in ct)
                     if is_chunked:
-                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.send_header("Transfer-Encoding", "chunked")
                     else:
-                        self.wfile.write(chunk)
-                    self.wfile.flush()
-                if is_chunked:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                return
+                        self.send_header("Content-Length", cl)
+                    self.end_headers()
+                    headers_sent = True
+
+                    while True:
+                        chunk = resp.read1(4096)
+                        if not chunk:
+                            break
+                        if is_chunked:
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        else:
+                            self.wfile.write(chunk)
+                        self.wfile.flush()
+                    if is_chunked:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    pool_log(f"[proxy] Client memutus koneksi saat menerima respons dari '{cand_id}' (kemungkinan client timeout)")
+                    return
             except Exception as e:
                 last_err = e
                 failed_ids.append(cand_id)
@@ -1982,6 +2010,9 @@ class Handler(BaseHTTPRequestHandler):
                     pool_log(f"[proxy] Instant failover ke '{candidates[idx + 1][0]}'...")
                     continue
             finally:
+                if inflight_counted:
+                    with LOCK:
+                        INFLIGHT[cand_id] = max(0, INFLIGHT.get(cand_id, 1) - 1)
                 try:
                     conn.close()
                 except Exception:
