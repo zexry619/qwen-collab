@@ -54,7 +54,7 @@ Menyediakan endpoint OpenAI-compatible permanen untuk **Qwen4-35B-A3B (Uncensore
    - Speculative decoding: **`--spec-type draft-mtp --spec-draft-n-max 2`** (acceptance 50–72%, decode **40–45 tok/s**). Hindari `draft-dflash2` pada model abliterated karena acceptance-nya hanya ~11,8%.
    - KV Cache & Context: **`-c 131072` (128K)** + `-fa on` + `--cache-type-k q4_0 --cache-type-v q4_0`. Menaikkan ke `192K` atau `K=q8_0` di 1×T4 akan menyentuh batas 15 GB VRAM dan melempar buffer `h_nextn` ke CPU.
    - Sampling resmi Qwen4 (`--reasoning on`): `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --repeat-penalty 1.0`.
-3. **Kaggle 2×T4 (30 GB VRAM, 31 GB RAM) — lihat `kaggle_qwen4_2xt4.py`:**
+3. **Kaggle 2×T4 (30 GB VRAM, 31 GB RAM) — lihat `kaggle_qwen4_2xt4.py` — RUTE TUTUP (2026-12-09):** Kaggle saat ini tidak bisa dipakai, sehingga rute ini tidak lagi relevan; hasil di bawah hanya catatan historis.
    - `--split-mode row` gagal di T4 (`device CUDA0 does not support split buffers`).
    - **`--split-mode tensor`** berhasil seimbang penuh (`12.721 MiB` di GPU 0 & `12.721 MiB` di GPU 1) untuk `alesha-pro IQ3_S` (15,47 GB) + `ngram-Q8_0` (20,27 GB) + **`262K` context** + `K=q8_0/V=q4_0` + `draft-mtp`.
    - Di container Kaggle via SSH, `nvidia-smi` berada di `/opt/bin/nvidia-smi` dan butuh `LD_LIBRARY_PATH=/usr/local/nvidia/lib64`.
