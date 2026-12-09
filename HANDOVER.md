@@ -58,6 +58,14 @@ Menyediakan endpoint OpenAI-compatible permanen untuk **Qwen4-35B-A3B (Uncensore
    - `--split-mode row` gagal di T4 (`device CUDA0 does not support split buffers`).
    - **`--split-mode tensor`** berhasil seimbang penuh (`12.721 MiB` di GPU 0 & `12.721 MiB` di GPU 1) untuk `alesha-pro IQ3_S` (15,47 GB) + `ngram-Q8_0` (20,27 GB) + **`262K` context** + `K=q8_0/V=q4_0` + `draft-mtp`.
    - Di container Kaggle via SSH, `nvidia-smi` berada di `/opt/bin/nvidia-smi` dan butuh `LD_LIBRARY_PATH=/usr/local/nvidia/lib64`.
+4. **Level 3: RPC antar 2 VM Colab — DIEVALUASI & SKIP (2026-12-09):**
+    - **Mekanisme `llama.cpp` RPC** (terverifikasi dari docs `multi-gpu.md` + diskusi #9136 + sharedllm): worker menjalankan `rpc-server -H 0.0.0.0 -p 50052` (cuma advertise VRAM, tanpa model); primary menjalankan `llama-server --rpc <ip>:50052 -ngl 99`. Ini **pipeline/layer-split**, bukan tensor-parallel → **1 network round-trip per token**. Rule of thumb: RTT < 5 ms = overhead nyaris tak terlihat; ~50 ms = painful; ≥ 150 ms = tidak layak untuk decode.
+    - **Fakta empiris antar VM Colab free tier (probe 2026-12-09, read-only via `colab exec`):**
+      - Inbound TCP arbitrer antar VM **DIBLOKIR firewall** — akun3 ↔ akun9 external IP timeout 2500 ms, fails 6/6 di semua port (22/18080/50052). Raw `--rpc ip:50052` langsung **tidak bisa**; butuh mesh overlay (Tailscale/ZeroTier, WireGuard via outbound UDP).
+      - Internal IP kedua VM **sama-sama `172.28.0.12`** (beda project/VPC) → komunikasi hanya via external IP; `ping` tidak tersedia di VM Colab (ukur via `socket.create_connection`).
+      - RTT ke VPS Jakarta (proksi geolokasi): **akun3 = 1,4 ms** (region Asia), **akun9 = 167 ms** (US/Eropa). RTT akun3↔akun9 ≈ **150–200 ms** → decode turun dari 40–45 tok/s jadi ~5–7 tok/s.
+    - **Verdict:** RPC antar VM **tidak layak** dengan penempatan region saat ini. Benefit RPC di sini murni kapasitas (IQ3_S 15,47 GB + 262K ctx di 30 GB VRAM gabungan), bukan speed — IQ2_S 12,47 GB sudah muat 100% di 1 T4.
+    - **Syarat agar layak bila direvisit:** pair **region affinity** (dua akun satu region, RTT < 5 ms) + Tailscale untuk konektivitas (IP Colab berubah tiap restart). Region Colab free di-assign acak → perlu probe RTT dulu sebelum pair. Untuk speed tensor-split sungguhan hanya mungkin di 1 mesin 2 GPU → Kaggle (poin 3), bukan antar-VM.
 
 ---
 
