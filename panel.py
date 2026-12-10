@@ -49,7 +49,17 @@ ACTIVE_PROCS = {}  # acct_id -> Popen
 INFLIGHT = {}  # acct_id -> active proxy request count
 HANDOVER_LOCK = threading.Lock()
 HANDOVER_IN_PROGRESS = False
+CONSECUTIVE_FAILS = 0
+NEXT_AUTO_HANDOVER_AT = 0
 STOP_EVENT = threading.Event()
+
+
+def _low_prio_preexec():
+    """Run spawned colab CLI subprocesses at lower CPU priority to protect VPS services."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
 
 os.makedirs(ACCOUNTS_DIR, exist_ok=True)
 
@@ -618,19 +628,24 @@ def deploy_account_sync(acct_id):
     pool_log(f"[{acct_id}] === PRE-WARM START (session={sess}) ===")
     env = colab_env_for(acct_id)
 
+    vm_touched = False
     try:
-        chk = subprocess.run([COLAB_BIN, "sessions"], env=env, capture_output=True, text=True, timeout=30)
-        if sess not in chk.stdout:
+        chk = subprocess.run([COLAB_BIN, "sessions"], env=env, capture_output=True, text=True, timeout=60, preexec_fn=_low_prio_preexec)
+        if sess in chk.stdout:
+            vm_touched = True
+        else:
             if "[?]" in chk.stdout:
+                vm_touched = True
                 pool_log(f"[{acct_id}] Cleaning up orphaned Colab session before provisioning...")
                 try:
-                    subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30)
+                    subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30, preexec_fn=_low_prio_preexec)
                 except Exception:
                     pass
+            vm_touched = True
             pool_log(f"[{acct_id}] Provisioning T4 GPU...")
             p_new = subprocess.Popen(
                 [COLAB_BIN, "new", "-s", sess, "--gpu", "T4"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, preexec_fn=_low_prio_preexec
             )
             new_lines = []
             rc_new = _stream_colab_proc(acct_id, p_new, hard_timeout=360, label="colab new", on_line=new_lines.append)
@@ -657,7 +672,7 @@ def deploy_account_sync(acct_id):
         for exec_try in range(1, 3):
             p_exec = subprocess.Popen(
                 [COLAB_BIN, "exec", "-s", sess, "--timeout", "840"],
-                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, preexec_fn=_low_prio_preexec
             )
             p_exec.stdin.write(code)
             p_exec.stdin.close()
@@ -720,11 +735,12 @@ def deploy_account_sync(acct_id):
     except Exception as e:
         err = str(e)
         pool_log(f"[{acct_id}] PRE-WARM ERROR: {err}")
-        # Clean up any orphaned Colab VM left running by the failed deploy
-        try:
-            subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30)
-        except Exception:
-            pass
+        # Clean up any orphaned Colab VM only if provisioning/session was actually touched
+        if vm_touched:
+            try:
+                subprocess.run([COLAB_BIN, "stop", "--all"], env=env, capture_output=True, text=True, timeout=30, preexec_fn=_low_prio_preexec)
+            except Exception:
+                pass
         now = int(time.time())
         with LOCK:
             a = STATE["accounts"].get(acct_id)
@@ -821,7 +837,7 @@ def pick_next_account(exclude_ids=None):
 
 def perform_handover(target_id=None, reason="scheduled rotation", replace_id="__AUTO__", make_primary=True):
     """Deploy/promote target_id in serialized fashion; optionally retire replace_id into cooldown."""
-    global HANDOVER_IN_PROGRESS
+    global HANDOVER_IN_PROGRESS, CONSECUTIVE_FAILS, NEXT_AUTO_HANDOVER_AT
     # Fast-path: if target_id is already ACTIVE, promote it in 0ms without launching another VM
     if target_id:
         with LOCK:
@@ -863,7 +879,16 @@ def perform_handover(target_id=None, reason="scheduled rotation", replace_id="__
         pool_log(f"Handover ({reason}): pre-warming '{target_id}' (active pool: {active_ids or ['none']}, primary: '{cur_primary or 'none'}')...")
         ok, pub_url, vram, err = deploy_account_sync(target_id)
         if not ok:
+            with LOCK:
+                CONSECUTIVE_FAILS += 1
+                if CONSECUTIVE_FAILS >= 3:
+                    delay = min(600, 60 * (2 ** (CONSECUTIVE_FAILS - 3)))
+                    NEXT_AUTO_HANDOVER_AT = time.time() + delay
+                    pool_log(f"Pool backoff: {CONSECUTIVE_FAILS} gagal beruntun -> jeda auto-handover {delay}s agar VPS tetap ringan.")
             return False
+        with LOCK:
+            CONSECUTIVE_FAILS = 0
+            NEXT_AUTO_HANDOVER_AT = 0
 
         now = int(time.time())
         promoted_msg = ""
@@ -936,7 +961,7 @@ print("HEALTH_OK", st, "VRAM=" + vram)
     try:
         r = subprocess.run(
             [COLAB_BIN, "exec", "-s", sess, "--timeout", "30"],
-            env=colab_env_for(acct_id), input=code, capture_output=True, text=True, timeout=40
+            env=colab_env_for(acct_id), input=code, capture_output=True, text=True, timeout=45, preexec_fn=_low_prio_preexec
         )
         out = r.stdout + "\n" + r.stderr
         if r.returncode == 0 and "HEALTH_OK 200" in out:
@@ -1028,6 +1053,11 @@ def pool_manager_loop():
                 pool_log(f"[{aid}] Kernel keep-alive: {'OK' if ok else 'WARN'}")
 
         if HANDOVER_IN_PROGRESS:
+            continue
+
+        with LOCK:
+            backoff_until = NEXT_AUTO_HANDOVER_AT
+        if now < backoff_until:
             continue
 
         # Case 3: Top-up active pool if below target_active (Primary + Hot-Standby)
